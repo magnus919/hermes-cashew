@@ -4,6 +4,11 @@ This lane verifies the provider against real Hermes modules in a separate
 process. It must not run through the repository `tests/conftest.py`, which
 injects a local `MemoryProvider` and `MemoryManager` substitute.
 
+The `Pinned Hermes lifecycle` CI job runs this matrix on main and pull
+requests using the wheel built by `wheel-smoke` in the same workflow run.
+The job logs the pinned host revision, tested checkout, wheel digest, and
+scenario results. Dependencies are provisioned before the offline harness runs.
+
 The lane is supported on Python 3.11 through 3.13, matching the pinned Hermes
 source, on the POSIX platforms supported by this plugin. Install the host
 dependencies before running it. The command

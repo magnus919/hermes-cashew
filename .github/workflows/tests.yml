@@ -171,6 +171,13 @@ jobs:
           .venv/bin/python -m build
           .venv/bin/python scripts/verify-distributions.py dist/*
 
+      - name: Upload candidate wheel for real Hermes
+        uses: actions/upload-artifact@v7
+        with:
+          name: hermes-cashew-test-wheel
+          path: dist/*.whl
+          if-no-files-found: error
+
       - name: CI-02 — install wheel into clean venv and verify discovery
         run: |
           set -o pipefail
@@ -254,5 +261,84 @@ jobs:
         run: |
           if grep -E 'Downloading.*MiniLM' wheel-smoke.log flat-smoke.log sdist-smoke.log; then
             echo "::error::Embedding model download detected during wheel smoke — offline env bypassed"
+            exit 1
+          fi
+
+  hermes-pinned-host:
+    name: Pinned Hermes lifecycle
+    needs: wheel-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      HF_DATASETS_OFFLINE: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: hermes-cashew-test-wheel
+          path: ${{ runner.temp }}/hermes-cashew-test-wheel
+
+      - name: Provision pinned Hermes and install the candidate wheel
+        shell: bash
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          work="$RUNNER_TEMP/hermes-pinned-host"
+          source="$work/source"
+          archive="$work/hermes.tar.gz"
+          export UV_PROJECT_ENVIRONMENT="$work/venv"
+          export UV_PYTHON_INSTALL_DIR="$work/python"
+
+          mkdir -p "$source"
+          read -r revision archive_sha256 < <(python -c '
+          from integration.run_pinned_host import HERMES_REVISION, HERMES_ARCHIVE_SHA256
+          print(HERMES_REVISION, HERMES_ARCHIVE_SHA256)
+          ')
+          printf 'Hermes revision: %s\nPR head: %s\nTested checkout: %s\n' \
+            "$revision" "$PR_HEAD_SHA" "$(git rev-parse HEAD)"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://codeload.github.com/NousResearch/hermes-agent/tar.gz/$revision" \
+            --output "$archive"
+          printf '%s  %s\n' "$archive_sha256" "$archive" | sha256sum --check
+          tar -xzf "$archive" --strip-components=1 -C "$source"
+          printf '{"revision":"%s","archive_sha256":"%s"}\n' \
+            "$revision" "$archive_sha256" > "$source/.hermes-source.json"
+
+          shopt -s nullglob
+          wheels=("$RUNNER_TEMP/hermes-cashew-test-wheel/"*.whl)
+          if [[ ${#wheels[@]} != 1 ]]; then
+            echo '::error::Expected exactly one wheel from the wheel-smoke job.'
+            exit 1
+          fi
+          sha256sum "${wheels[0]}"
+          python -m pip install "uv==0.11.18"
+          uv sync --frozen --no-dev --no-install-project --managed-python \
+            --python 3.12.11 --project "$source"
+          host_python="$UV_PROJECT_ENVIRONMENT/bin/python"
+          uv pip freeze --python "$host_python" > "$work/hermes-constraints.txt"
+          uv pip install --python "$host_python" --constraint "$work/hermes-constraints.txt" \
+            "${wheels[0]}"
+          "$host_python" scripts/verify-cashew-baseline.py --installed
+
+      - name: Exercise flat, development, and wheel installs in real Hermes
+        shell: bash
+        run: |
+          work="$RUNNER_TEMP/hermes-pinned-host"
+          "$work/venv/bin/python" integration/run_pinned_host.py \
+            --hermes-source "$work/source" --hermes-archive "$work/hermes.tar.gz" \
+            2>&1 | tee "$work/lifecycle.log"
+          if grep -E 'Downloading.*MiniLM' "$work/lifecycle.log"; then
+            echo '::error::Embedding model download detected during pinned Hermes lifecycle.'
             exit 1
           fi

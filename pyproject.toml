@@ -36,12 +36,12 @@ dev = [
     "deptry>=0.12,<1",
     # Required by the locked diagnostics boundary regressions. Runtime remains opt-in.
     "opentelemetry-api>=1.20,<2",
-    "sentry-sdk>=1.40,<3",
+    "sentry-sdk>=1.40,<4",
 ]
 
 tracing = [
     "opentelemetry-api>=1.20,<2",
-    "sentry-sdk>=1.40,<3",
+    "sentry-sdk>=1.40,<4",
 ]
 
 [project.entry-points."hermes_agent.plugins"]

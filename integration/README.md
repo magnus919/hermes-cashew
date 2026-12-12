@@ -1,5 +1,7 @@
 # Pinned Hermes integration lane
 
+After [candidate evaluation](../docs/upstream-compatibility.md#candidate-evaluation), verify the proposed pin in all three layouts, including durable cron.
+
 This lane verifies the provider against real Hermes modules in a separate
 process. It must not run through the repository `tests/conftest.py`, which
 injects a local `MemoryProvider` and `MemoryManager` substitute.

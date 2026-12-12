@@ -254,3 +254,46 @@ That is measurement evidence for
 [#193](https://github.com/magnus919/hermes-cashew/issues/193), not a production
 claim. The harness never opens `~/.hermes` and does not alter the production
 sleep implementation.
+
+## Candidate evaluation
+
+Evaluate one trusted canonical Cashew source archive before proposing a pin
+change. Supply its independently verified digest and full commit ID. The
+checker never fetches an archive. It executes candidate Python after checking
+the digest, any Git archive commit header, and the sleep and repair signatures.
+Use a disposable directory outside both this checkout and `HERMES_HOME`.
+The subprocess uses a private profile and offline embedding settings. This
+isolation does not sandbox untrusted code.
+
+```bash
+uv run --frozen --extra dev python scripts/check-cashew-candidate.py \
+  --ref "$REF" --commit "$COMMIT" --archive "$ARCHIVE" \
+  --sha256 "$SHA256" --scratch "$(mktemp -d)"
+```
+
+Read the JSON on stdout. Exit zero and `eligible: true` require all nine
+contracts to pass. A missing bounded sleep or caller-owned repair API stops
+evaluation before import. Inspect each contract's reason for failures and
+skipped checks. The checker leaves the production pin and release tags alone.
+
+For an eligible candidate, make the pin change separately. Require both
+`scripts/verify-cashew-baseline.py` and `scripts/verify-distributions.py` to
+pass on that change, then run the [flat, dev and wheel lifecycle](../integration/README.md)
+including durable cron. Installed-host CI belongs to #267 and
+`integration/run_pinned_host.py`.
+
+To rebuild the current composite, use the recorded full archive for
+`fcb4919ac37144bfbeb822eaafc668a4bdceb791` with the matching production
+verifier and run both commands from the checkout.
+
+```bash
+uv run --frozen --extra dev python scripts/vendor-cashew.py "$COMPOSITE_ARCHIVE"
+uv run --frozen --extra dev python scripts/verify-cashew-baseline.py
+```
+
+Restoring source leaves profile data unchanged. Stop competing Hermes and
+Cashew writers before migration. Retain a verified SQLite backup under the
+profile's `cashew/backups/` and check both stored embedding dimensions and
+the vector table after migration. If migration or postcondition checks fail,
+restore the verified backup and confirm the original data and dimensions
+before resuming writes.

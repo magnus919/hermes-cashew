@@ -10,7 +10,14 @@ concurrency:
 
 jobs:
   droid-review:
-    if: github.event.pull_request.draft == false
+    # Forks cannot authenticate this automatic job. Use the existing
+    # maintainer-triggered review command for external pull requests.
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.sender.type == 'User' &&
+      github.actor != 'dependabot[bot]' &&
+      github.actor != 'app/dependabot'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -22,6 +29,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 1
+          persist-credentials: false
       - name: Run Droid Auto Review
         uses: Factory-AI/droid-action@e5ae50268211d2e9ac85edb57c28bf253b6627f7
         with:

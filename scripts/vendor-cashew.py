@@ -4,14 +4,17 @@
 from __future__ import annotations
 
 import argparse
-import gzip
 import hashlib
-import io
 import json
-import tarfile
 from pathlib import Path
 
-from cashew_archive import VENDOR, source_contract, unpack, write_engine
+from cashew_archive import (
+    VENDOR,
+    pack_pristine,
+    source_contract,
+    unpack,
+    write_engine,
+)
 
 
 def main() -> None:
@@ -34,14 +37,7 @@ def main() -> None:
         "files": write_engine(VENDOR, files, license_text, contract),
         "license_sha256": hashlib.sha256(license_text).hexdigest(),
     }
-    pristine = io.BytesIO()
-    with tarfile.open(fileobj=pristine, mode="w") as archive:
-        for name, original in sorted(files.items()):
-            info = tarfile.TarInfo(name)
-            info.size = len(original)
-            info.mode = 0o644
-            archive.addfile(info, io.BytesIO(original))
-    snapshot = gzip.compress(pristine.getvalue(), mtime=0)
+    snapshot = pack_pristine(files)
     (VENDOR / "pristine-core.tar.gz").write_bytes(snapshot)
     manifest["pristine_sha256"] = hashlib.sha256(snapshot).hexdigest()
     (VENDOR / "provenance.json").write_text(

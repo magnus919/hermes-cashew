@@ -6,10 +6,17 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import io
+import struct
 import tarfile
+import zlib
 from pathlib import Path, PurePosixPath
 
 VENDOR = Path(__file__).resolve().parents[1] / "plugins/memory/cashew/_vendor"
+# Deterministic RFC 1952 gzip header matching the pinned pristine-core.tar.gz:
+# magic 1f 8b, deflate (08), FLG=0, mtime=0, XFL=2 (level 9), OS=19 (macOS).
+# Emitting the header explicitly avoids Python 3.10 (OS=255) vs 3.12+ (host OS)
+# drift from gzip.compress(..., mtime=0).
+PRISTINE_GZIP_HEADER = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\x13"
 
 
 def source_contract():
@@ -72,3 +79,21 @@ def write_engine(vendor: Path, files: dict[str, bytes], license_text: bytes, con
             "runtime_sha256": hashlib.sha256(relocated).hexdigest(),
         }
     return hashes
+
+
+def pack_pristine(files: dict[str, bytes]) -> bytes:
+    """Build deterministic pristine-core.tar.gz bytes for *files*."""
+    pristine = io.BytesIO()
+    with tarfile.open(fileobj=pristine, mode="w", format=tarfile.PAX_FORMAT) as archive:
+        for name, original in sorted(files.items()):
+            info = tarfile.TarInfo(name)
+            info.size = len(original)
+            info.mode = 0o644
+            archive.addfile(info, io.BytesIO(original))
+    raw_tar = pristine.getvalue()
+    compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
+    body = compressor.compress(raw_tar) + compressor.flush()
+    trailer = struct.pack(
+        "<LL", zlib.crc32(raw_tar) & 0xFFFFFFFF, len(raw_tar) & 0xFFFFFFFF
+    )
+    return PRISTINE_GZIP_HEADER + body + trailer

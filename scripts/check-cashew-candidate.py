@@ -34,17 +34,23 @@ def parameters(files, module, name):
     return set()
 
 
+def _validate_scratch(scratch: Path) -> Path:
+    resolved = scratch.expanduser().resolve()
+    forbidden = [ROOT.resolve(), (Path.home() / ".hermes").resolve()]
+    configured_home = os.environ.get("HERMES_HOME", "").strip()
+    if configured_home:
+        forbidden.append(Path(configured_home).expanduser().resolve())
+    if any(resolved.is_relative_to(path) for path in forbidden):
+        raise ValueError(
+            "scratch must be outside the checkout, ~/.hermes, and HERMES_HOME"
+        )
+    return resolved
+
+
 def evaluate(args, data, contracts):
     from cashew_archive import source_contract, unpack, write_engine
 
-    scratch = args.scratch.resolve()
-    home = (
-        Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
-        .expanduser()
-        .resolve()
-    )
-    if scratch.is_relative_to(ROOT) or scratch.is_relative_to(home):
-        raise ValueError("scratch must be outside the checkout and HERMES_HOME")
+    scratch = _validate_scratch(args.scratch)
     files, license_text = unpack(data, args.commit)
     required = {
         "db_path",

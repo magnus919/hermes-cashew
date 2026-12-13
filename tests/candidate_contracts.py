@@ -116,13 +116,15 @@ def _adapter_preserves_profile_backup_and_before_after_identity(
             "CREATE VIRTUAL TABLE vec_embeddings USING vec0("
             f"node_id TEXT PRIMARY KEY, embedding float[{DIMENSION}] distance_metric=cosine)"
         )
-        for index, node_id in enumerate(("left", "right", "third")):
+        for index, node_id in enumerate(("left", "right", "third", "z-fourth")):
             vector = np.zeros(DIMENSION, dtype=np.float32)
             if index == 0:
                 vector[0] = 1.0
-            else:
+            elif index < 3:
                 vector[0] = 0.92
                 vector[index] = np.sqrt(1.0 - 0.92**2)
+            else:
+                vector[index] = 1.0
             conn.execute(
                 "INSERT INTO thought_nodes "
                 "(id, content, node_type, domain, timestamp, source_file, permanent) "
@@ -131,7 +133,7 @@ def _adapter_preserves_profile_backup_and_before_after_identity(
                     node_id,
                     f"memory {node_id}",
                     f"source-{index}",
-                    1 if index == 0 else 0,
+                    1 if index in {0, 3} else 0,
                 ),
             )
             blob = vector.tobytes()
@@ -163,7 +165,9 @@ def _adapter_preserves_profile_backup_and_before_after_identity(
 
     assert result["status"] in {"completed", "partial", "unavailable"}
     assert result["dream_generation"] == "skipped"
-    assert result["nodes_selected"] <= 3
+    assert result["nodes_selected"] == 3
+    assert result["nodes_with_embeddings"] == 3
+    assert result["total_nodes"] == 4
     assert result["cross_link_directed_rows"] == result["cross_links_created"] * 2
     after = _snapshot(db_path)
     before_nodes = {row[0]: row for row in before["nodes"]}
@@ -171,11 +175,16 @@ def _adapter_preserves_profile_backup_and_before_after_identity(
     assert set(after_nodes) == set(before_nodes)
     for node_id, before_row in before_nodes.items():
         after_row = after_nodes[node_id]
-        # Upstream may promote a core memory during the cycle. Every other
-        # persisted node field remains part of this before/after invariant.
+        # Upstream may promote top-sqrt(N) nodes to core_memory (which also sets
+        # permanent=1). Every other persisted node field remains invariant.
         assert after_row[0:2] == before_row[0:2]
-        assert after_row[3:] == before_row[3:]
-        assert after_row[2] in {before_row[2], "core_memory"}
+        assert after_row[3:10] == before_row[3:10]
+        assert after_row[11:] == before_row[11:]
+        if after_row[2] == "core_memory":
+            assert after_row[10] == 1
+        else:
+            assert after_row[2] == before_row[2]
+            assert after_row[10] == before_row[10]
     assert after["meta"] == before["meta"]
     assert after["embeddings"] == before["embeddings"]
     assert after["vec"] == before["vec"]
@@ -222,7 +231,14 @@ def _cross_link_cap_reports_truthful_persisted_directed_rows(
     db_path = tmp_path / "cap.db"
     ensure_schema(str(db_path))
     with sqlite3.connect(db_path) as conn:
-        vectors = [("a", 0, None), ("b", 0, 1), ("c", 2, None), ("d", 2, 3)]
+        vectors = [
+            ("a", 0, None),
+            ("b", 0, 1),
+            ("c", 2, None),
+            ("d", 2, 3),
+            ("e", 4, None),
+            ("f", 4, 5),
+        ]
         for index, (node_id, axis, extra) in enumerate(vectors):
             vector = np.zeros(DIMENSION, dtype=np.float32)
             vector[axis] = 1.0 if extra is None else 0.92
@@ -249,16 +265,20 @@ def _cross_link_cap_reports_truthful_persisted_directed_rows(
         embedding_client=_EmbeddingClient(),
     )
 
-    assert result["cross_link_candidates"] >= 2
+    assert result["status"] == "completed"
+    assert result["nodes_selected"] == 4
+    assert result["nodes_with_embeddings"] == 4
+    assert result["total_nodes"] == 6
+    assert result["cross_link_candidates"] == 2
     assert result["cross_link_capped"] is True
     assert result["cross_links_created"] == 1
     assert result["cross_link_directed_rows"] == 2
     with sqlite3.connect(db_path) as conn:
-        persisted = conn.execute(
-            "SELECT COUNT(*) FROM derivation_edges WHERE reasoning LIKE 'cross%'"
-        ).fetchone()[0]
-    assert persisted == result["cross_link_directed_rows"]
-    assert persisted <= 2
+        edges = conn.execute(
+            "SELECT parent_id, child_id FROM derivation_edges WHERE reasoning LIKE 'cross%'"
+        ).fetchall()
+    assert len(edges) == result["cross_link_directed_rows"] == 2
+    assert {node for pair in edges for node in pair} <= {"a", "b", "c", "d"}
 
 
 def _gc_audit_and_permanence_are_preserved_at_upstream_boundary(
@@ -484,14 +504,17 @@ def _past_first_batch(tmp_path: Path) -> None:
             batches.append(texts)
             return np.eye(DIMENSION, dtype=np.float32)[list(map(int, texts))]
 
-    sleep_adapter.run_sleep_cycle(
+    result = sleep_adapter.run_sleep_cycle(
         str(db),
-        limit=6,
+        limit=4,
         orphan_limit=5,
         orphan_batch_size=2,
         embedding_client=Client(),
         embedding_model=MODEL,
     )
+    assert result["nodes_selected"] == 4
+    assert result["nodes_with_embeddings"] == 4
+    assert result["total_nodes"] == 6
     assert [len(batch) for batch in batches] == [2, 2, 1], batches
     with closing(sqlite3.connect(db)) as conn:
         rows = conn.execute("SELECT node_id, vector FROM embeddings").fetchall()

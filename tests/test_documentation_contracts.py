@@ -228,14 +228,24 @@ def test_ci_matrix_coverage_artifacts_have_unique_names() -> None:
     assert upload["with"]["name"] == "coverage-py${{ matrix.python }}"
 
 
-def test_droid_tag_uses_the_minimum_oidc_permission_for_its_pinned_action() -> None:
-    workflow = yaml.safe_load((ROOT / ".github/workflows/droid.yml").read_text())
-    job = workflow["jobs"]["droid"]
-    assert job["permissions"] == {
-        "contents": "read",
-        "pull-requests": "write",
-        "issues": "write",
-        "actions": "read",
-        "id-token": "write",
-    }
+def test_droid_nous_review_limits_permissions_and_keeps_secrets_on_separate_steps() -> (
+    None
+):
+    source = (ROOT / ".github/workflows/droid-nous-review.yml").read_text()
+    workflow = yaml.safe_load(source)
+    job = workflow["jobs"]["review"]
+    assert workflow["permissions"] == {}
+    assert job["permissions"] == {"contents": "read", "pull-requests": "write"}
     assert "github.actor == github.repository_owner" in job["if"]
+    assert "github.event.repository.default_branch" in job["if"]
+    assert "DROID_AUTO_REVIEW_ENABLED == 'true'" in job["if"]
+    assert job["steps"][0]["with"]["persist-credentials"] is False
+    assert [set(step.get("env", {})) for step in job["steps"]] == [
+        set(),
+        {"GH_REVIEW_TOKEN", "PR_NUMBER", "EXPECTED_HEAD"},
+        {"NOUS_API_KEY"},
+        {"GH_REVIEW_TOKEN"},
+    ]
+    assert "FACTORY_API_KEY" not in source
+    assert not (ROOT / ".github/workflows/droid.yml").exists()
+    assert not (ROOT / ".github/workflows/droid-review.yml").exists()

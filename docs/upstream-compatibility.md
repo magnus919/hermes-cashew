@@ -254,3 +254,70 @@ That is measurement evidence for
 [#193](https://github.com/magnus919/hermes-cashew/issues/193), not a production
 claim. The harness never opens `~/.hermes` and does not alter the production
 sleep implementation.
+
+## Candidate evaluation
+
+Evaluate one trusted canonical Cashew source archive before proposing a pin
+change. Supply its independently verified digest and full commit ID. The
+checker never fetches an archive. It executes candidate Python after checking
+the digest, any Git archive commit header, and the sleep and repair signatures.
+Use a disposable directory outside this checkout, `~/.hermes`, and `HERMES_HOME`.
+The subprocess uses a private profile and offline embedding settings. This
+isolation does not sandbox untrusted code.
+
+```bash
+uv run --frozen --extra dev python scripts/check-cashew-candidate.py \
+  --ref "$REF" --commit "$COMMIT" --archive "$ARCHIVE" \
+  --sha256 "$SHA256" --scratch "$(mktemp -d)"
+```
+
+Read the JSON on stdout. Exit zero and `eligible: true` require all nine
+contracts to pass. A missing bounded sleep or caller-owned repair API stops
+evaluation before import. Inspect each contract's reason for failures and
+skipped checks. The checker leaves the production pin and release tags alone.
+
+For an eligible candidate, make the pin change separately. Require both
+`scripts/verify-cashew-baseline.py` and `scripts/verify-distributions.py` to
+pass on that change, then run the [flat, dev and wheel lifecycle](../integration/README.md)
+including durable cron. Installed-host CI belongs to #267 and
+`integration/run_pinned_host.py`.
+
+To rebuild the current composite, use the recorded full archive for
+`fcb4919ac37144bfbeb822eaafc668a4bdceb791` with the matching production
+verifier and run both commands from the checkout.
+
+```bash
+uv run --frozen --extra dev python scripts/vendor-cashew.py "$COMPOSITE_ARCHIVE"
+uv run --frozen --extra dev python scripts/verify-cashew-baseline.py
+```
+
+`scripts/vendor-cashew.py` writes `pristine-core.tar.gz` as a sorted PAX tar
+(`mode=0644`, `mtime=0`) compressed with raw deflate level 9 and the fixed
+RFC 1952 gzip header (`1f 8b 08 00 00 00 00 00 02 13`: `FLG=0`, `MTIME=0`,
+`XFL=2`, `OS=19`), avoiding `gzip.compress(..., mtime=0)` header drift across
+Python versions (`OS=255` on Python 3.10 vs host OS on Python 3.12+).
+
+Verified prior-pin rebuild evidence for the composite archive
+`fcb4919ac37144bfbeb822eaafc668a4bdceb791.tar.gz`
+(`sha256=23765a473ab550db86856fd4b8f0a011d6046196f2e87ebb263a752e8d114db3`):
+
+- **Host**: `macOS-27.2-arm64-arm-64bit` (`arm64`), `uv 0.13.9`
+- **Interpreters**: CPython `3.12.11` and `3.10.20`, both with `zlib 1.2.12`
+  (runtime `1.2.12`) and SQLite `3.50.4`
+  (`2025-07-30 19:33:53 4d8adfb30e03f9cf27f800a2c1ba3c48fb4ca1b08b0f5ed59a4d5ecbf45e20a3`)
+- **Result**: Both interpreters reproduced all 25 bundled files,
+  `provenance.json`, and `pristine-core.tar.gz`
+  (`pristine_sha256=017a81f3a23c6d3195c3d6b1096d35bb2e83f2ebc069a7853d49a465cf0f568c`)
+  with zero diff under `plugins/memory/cashew/_vendor/` and passed
+  `scripts/verify-cashew-baseline.py`.
+- **Scope**: Byte-for-byte `pristine_sha256` reproduction assumes a standard
+  `zlib` level-9 deflate stream matching `zlib 1.2.12`; Linux hosts and
+  alternate deflate implementations (such as `zlib-ng`) were not executed in
+  this verification pass.
+
+Restoring source leaves profile data unchanged. Stop competing Hermes and
+Cashew writers before migration. Retain a verified SQLite backup under the
+profile's `cashew/backups/` and check both stored embedding dimensions and
+the vector table after migration. If migration or postcondition checks fail,
+restore the verified backup and confirm the original data and dimensions
+before resuming writes.

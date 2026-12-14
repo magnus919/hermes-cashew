@@ -68,6 +68,8 @@ Without the symlink, the entry-point loader fails with `ModuleNotFoundError`. En
 
 ### Running Tests
 
+For a Cashew pin change, run the [candidate evaluation](docs/upstream-compatibility.md#candidate-evaluation) first.
+
 ```bash
 uv run --frozen --extra dev pytest                          # full suite
 uv run --frozen --extra dev pytest tests/test_name.py -xvs  # single file

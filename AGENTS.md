@@ -39,6 +39,8 @@ git push -u origin HEAD
 
 ### Release Process
 
+Before proposing a new Cashew pin, follow [candidate evaluation](docs/upstream-compatibility.md#candidate-evaluation).
+
 Releases are triggered by pushing a `v*` tag. The release workflow gates on tests passing, auto-syncs plugin manifest versions, builds the wheel, and publishes to PyPI via trusted publishing.
 
 The selected Cashew engine is bundled privately under

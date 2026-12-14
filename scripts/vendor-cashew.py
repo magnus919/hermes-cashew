@@ -4,85 +4,40 @@
 from __future__ import annotations
 
 import argparse
-import gzip
 import hashlib
-import importlib.util
-import io
 import json
-import tarfile
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
-VENDOR = Path(__file__).resolve().parents[1] / "plugins/memory/cashew/_vendor"
+from cashew_archive import (
+    VENDOR,
+    pack_pristine,
+    source_contract,
+    unpack,
+    write_engine,
+)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     args = parser.parse_args()
-    # The verifier owns both the approved identity and the packaging transform.
-    # Load its dependency-free module without importing the provider/engine.
-    spec = importlib.util.spec_from_file_location(
-        "_cashew_source_contract", VENDOR / "verify.py"
-    )
-    assert spec is not None and spec.loader is not None
-    contract = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(contract)
+    contract = source_contract()
     data = args.archive.read_bytes()
     if hashlib.sha256(data).hexdigest() != contract.ARCHIVE_SHA256:
         raise SystemExit("upstream archive SHA-256 mismatch")
-    files = {}
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
-        for member in archive.getmembers():
-            path = PurePosixPath(member.name)
-            relative = PurePosixPath(*path.parts[1:])
-            if (
-                member.isfile()
-                and relative.parts
-                and (
-                    relative.parts[0] == "core"
-                    or str(relative)
-                    in {"scripts/__init__.py", "scripts/migrate_embeddings.py"}
-                )
-            ):
-                if ".." in relative.parts or relative.is_absolute():
-                    raise SystemExit("invalid upstream path")
-                source = archive.extractfile(member)
-                assert source is not None
-                files[str(relative)] = source.read()
-            elif str(relative) == "LICENSE":
-                source = archive.extractfile(member)
-                assert source is not None
-                license_text = source.read()
-    VENDOR.mkdir(parents=True, exist_ok=True)
-    (VENDOR / "__init__.py").write_text(
-        '"""Private, provenance-verified upstream Cashew engine."""\n'
-    )
-    (VENDOR / "LICENSE").write_bytes(license_text)
+    files, license_text = unpack(data, contract.COMMIT)
+    if license_text is None:
+        raise SystemExit("missing upstream LICENSE")
     manifest = {
         "commit": contract.COMMIT,
         "tree": contract.TREE,
         "archive_url": f"https://github.com/magnus919/true/archive/{contract.COMMIT}.tar.gz",
         "archive_sha256": contract.ARCHIVE_SHA256,
         "relocation": "relative intra-engine imports; remove migration CLI sys.path bootstrap",
-        "files": {},
+        "files": write_engine(VENDOR, files, license_text, contract),
         "license_sha256": hashlib.sha256(license_text).hexdigest(),
     }
-    pristine = io.BytesIO()
-    with tarfile.open(fileobj=pristine, mode="w") as archive:
-        for name, original in sorted(files.items()):
-            info = tarfile.TarInfo(name)
-            info.size = len(original)
-            info.mode = 0o644
-            archive.addfile(info, io.BytesIO(original))
-            relocated = contract.relocate(name, original)
-            destination = VENDOR / name
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(relocated)
-            manifest["files"][name] = {
-                "upstream_sha256": hashlib.sha256(original).hexdigest(),
-                "runtime_sha256": hashlib.sha256(relocated).hexdigest(),
-            }
-    snapshot = gzip.compress(pristine.getvalue(), mtime=0)
+    snapshot = pack_pristine(files)
     (VENDOR / "pristine-core.tar.gz").write_bytes(snapshot)
     manifest["pristine_sha256"] = hashlib.sha256(snapshot).hexdigest()
     (VENDOR / "provenance.json").write_text(

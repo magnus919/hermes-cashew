@@ -1,0 +1,52 @@
+name: Droid Nous Review
+
+on:
+  pull_request_target:
+    types: [opened, reopened, ready_for_review, synchronize]
+  workflow_dispatch:
+    inputs:
+      pull_request:
+        description: Open pull request number
+        required: true
+        type: number
+
+permissions: {}
+
+concurrency:
+  group: droid-nous-${{ github.event.pull_request.number || inputs.pull_request }}
+  cancel-in-progress: false
+
+jobs:
+  review:
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      ((github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner) ||
+       (github.event_name == 'pull_request_target' && vars.DROID_AUTO_REVIEW_ENABLED == 'true' &&
+        github.event.pull_request.draft == false &&
+        github.event.pull_request.user.login == github.repository_owner &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      # For both triggers the workflow and checkout are on the default branch.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Fetch a bounded pull request diff from GitHub
+        env:
+          GH_REVIEW_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pull_request }}
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/droid_nous_review.py collect
+      - name: Review and verify using the Nous endpoint only
+        env:
+          NOUS_API_KEY: ${{ secrets.NOUS_API_KEY }}
+        run: python3 scripts/droid_nous_review.py review
+      - name: Publish an advisory comment on the exact reviewed commit
+        env:
+          GH_REVIEW_TOKEN: ${{ github.token }}
+        run: python3 scripts/droid_nous_review.py publish

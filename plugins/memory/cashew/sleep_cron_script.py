@@ -186,6 +186,9 @@ def main() -> None:
         if not config.sleep_cycles or not config.sleep_schedule:
             print(json.dumps({}))
             return
+        if not config_module.is_memory_provider_active(hermes_home):
+            print(json.dumps({}))
+            return
         db_path = _resolve_db_path(hermes_home, config.cashew_db_path, config_module)
 
         # Resolve the LLM callable from auxiliary config for dream generation.
@@ -227,6 +230,8 @@ def main() -> None:
                 cache_exclusive=True,
                 deadline=1.5,
             ):
+                if not config_module.is_memory_provider_active(hermes_home):
+                    raise _CronAdmissionError("Cashew memory provider is inactive")
                 _runtime_epoch(db_path, config.embedding_model, dimension)
                 conn = sqlite3.connect(db_path)
                 try:

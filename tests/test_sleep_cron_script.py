@@ -65,6 +65,8 @@ def _write_installation(implementation: Path, identity: str) -> None:
         "        conn.execute('CREATE TABLE IF NOT EXISTS hermes_provider_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')\n"
         "        conn.executemany('INSERT OR REPLACE INTO hermes_provider_meta VALUES (?, ?)', [('embedding_model', config.embedding_model), ('embedding_dim', '384'), ('vec_dim', '384'), ('maintenance_epoch', '1')])\n"
         "    return config\n"
+        "def is_memory_provider_active(hermes_home, provider_name='cashew'):\n"
+        "    return True\n"
         "def resolve_db_path(home, raw):\n"
         "    return Path(home) / raw\n"
         "def resolve_model_fn(*, hermes_home, config):\n"
@@ -522,3 +524,550 @@ def test_generated_cron_scrubs_caught_dream_failure_at_dynamic_root_and_core_han
         assert canary not in emitted
     assert emitted.count("cashew local log event error=RuntimeError") >= 2
     assert marker.read_text() == "flat"
+
+
+def _write_host_seam_stubs(
+    stub_root: Path, *, parked_profiles: set[str] | None = None
+) -> None:
+    """Install a minimal file-backed Hermes host seam on PYTHONPATH for subprocesses."""
+    stub_root.mkdir(parents=True, exist_ok=True)
+    (stub_root / "hermes_constants.py").write_text(
+        "import contextvars\n"
+        "from pathlib import Path\n"
+        "_ACTIVE_HOME = contextvars.ContextVar('test_hermes_home', default=None)\n"
+        "def set_hermes_home_override(path):\n"
+        "    return _ACTIVE_HOME.set(Path(path))\n"
+        "def reset_hermes_home_override(token):\n"
+        "    _ACTIVE_HOME.reset(token)\n"
+        "def get_hermes_home():\n"
+        "    return _ACTIVE_HOME.get()\n",
+        encoding="utf-8",
+    )
+    cli_dir = stub_root / "hermes_cli"
+    cli_dir.mkdir(exist_ok=True)
+    (cli_dir / "__init__.py").write_text("", encoding="utf-8")
+    (cli_dir / "config.py").write_text(
+        "import yaml\n"
+        "from hermes_constants import get_hermes_home\n"
+        "def load_config_readonly():\n"
+        "    home = get_hermes_home()\n"
+        "    if home is None:\n"
+        "        return {}\n"
+        "    path = home / 'config.yaml'\n"
+        "    if not path.is_file():\n"
+        "        return {}\n"
+        "    return yaml.safe_load(path.read_text(encoding='utf-8')) or {}\n"
+        "read_raw_config_readonly = load_config_readonly\n",
+        encoding="utf-8",
+    )
+    if parked_profiles is not None:
+        plugins_dir = stub_root / "plugins"
+        memory_dir = plugins_dir / "memory"
+        memory_dir.mkdir(parents=True, exist_ok=True)
+        (plugins_dir / "__init__.py").write_text("", encoding="utf-8")
+        (memory_dir / "__init__.py").write_text(
+            "from hermes_constants import get_hermes_home\n"
+            f"_PARKED = {sorted(parked_profiles)!r}\n"
+            "def parked_provider_notice(name):\n"
+            "    home = get_hermes_home()\n"
+            "    if name == 'cashew' and home is not None and str(home.resolve()) in _PARKED:\n"
+            "        return 'cashew is disabled by plugins.disabled'\n"
+            "    return None\n",
+            encoding="utf-8",
+        )
+
+
+def _seed_synthetic_orphan_db(db_path: Path, node_id: str, model: str) -> None:
+    """Create a minimal Cashew brain with one un-embedded synthetic orphan row."""
+    import sqlite3
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS thought_nodes ("
+            "  id TEXT PRIMARY KEY, content TEXT, node_type TEXT DEFAULT 'fact',"
+            "  domain TEXT DEFAULT 'user', permanent INTEGER DEFAULT 0,"
+            "  decayed INTEGER DEFAULT 0, access_count INTEGER DEFAULT 0,"
+            "  timestamp TEXT"
+            ")"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS embeddings ("
+            "  node_id TEXT PRIMARY KEY, vector BLOB, model TEXT, updated_at TEXT"
+            ")"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS hermes_provider_meta ("
+            "  key TEXT PRIMARY KEY, value TEXT NOT NULL"
+            ")"
+        )
+        conn.executemany(
+            "INSERT OR REPLACE INTO hermes_provider_meta VALUES (?, ?)",
+            [
+                ("embedding_model", model),
+                ("embedding_dim", "4"),
+                ("vec_dim", "4"),
+                ("maintenance_epoch", "1"),
+            ],
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO thought_nodes (id, content, node_type, domain, timestamp) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                node_id,
+                f"synthetic orphan {node_id}",
+                "fact",
+                "user",
+                "2026-09-12T00:00:00",
+            ),
+        )
+        conn.commit()
+
+
+def _install_real_config_profile(
+    hermes_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    jobs_by_profile: dict[Path, list[dict]],
+) -> tuple[Path, Path]:
+    """Install a flat Cashew profile with real config.py and a fake multi-profile cron store."""
+    import shutil
+    from contextlib import contextmanager
+
+    active_store: list[Path] = [hermes_home]
+    cron_package = types.ModuleType("cron")
+    cron_package.__path__ = []  # type: ignore[attr-defined]
+    cron_jobs = types.ModuleType("cron.jobs")
+
+    @contextmanager
+    def use_cron_store(home: Path):
+        resolved = Path(home).resolve()
+        jobs_by_profile.setdefault(resolved, [])
+        previous = active_store[0]
+        active_store[0] = resolved
+        try:
+            yield
+        finally:
+            active_store[0] = previous
+
+    def list_jobs(*, include_disabled: bool = False):
+        return [
+            dict(job)
+            for job in jobs_by_profile.setdefault(active_store[0], [])
+            if include_disabled or job.get("enabled", True) is not False
+        ]
+
+    def create_job(**kwargs):
+        store = jobs_by_profile.setdefault(active_store[0], [])
+        job = {"id": f"job-{active_store[0].name}-{len(store)}", **kwargs}
+        store.append(job)
+        return dict(job)
+
+    def update_job(job_id: str, updates: dict):
+        for job in jobs_by_profile.setdefault(active_store[0], []):
+            if job.get("id") == job_id:
+                job.update(updates)
+                return dict(job)
+        return None
+
+    def remove_job(job_id: str):
+        store = jobs_by_profile.setdefault(active_store[0], [])
+        store[:] = [job for job in store if job.get("id") != job_id]
+
+    cron_jobs.use_cron_store = use_cron_store
+    cron_jobs.list_jobs = list_jobs
+    cron_jobs.create_job = create_job
+    cron_jobs.update_job = update_job
+    cron_jobs.remove_job = remove_job
+    cron_jobs.parse_schedule = lambda schedule: schedule
+    monkeypatch.setitem(sys.modules, "cron", cron_package)
+    monkeypatch.setitem(sys.modules, "cron.jobs", cron_jobs)
+
+    source_root = Path(__file__).parents[1] / "plugins" / "memory" / "cashew"
+    implementation = (
+        hermes_home / "plugins" / "cashew" / "plugins" / "memory" / "cashew"
+    )
+    implementation.mkdir(parents=True)
+    for filename in (
+        "config.py",
+        "admission.py",
+        "locking.py",
+        "log_filter.py",
+        "sleep_cron_script.py",
+    ):
+        shutil.copy2(source_root / filename, implementation / filename)
+    (implementation / "embedding_worker.py").write_text("# test worker marker\n")
+    (implementation / "embedding_process.py").write_text(
+        "import os\n"
+        "def _event(value):\n"
+        "    path = os.environ.get('CRON_EVENTS')\n"
+        "    if path:\n"
+        "        with open(path, 'a') as handle: handle.write(value + '\\n')\n"
+        "class EmbeddingSupervisor:\n"
+        "    def __init__(self, **kwargs): self.dimension = 4; self.generation = 'test-gen'\n"
+        "    def start(self): _event('start'); return self.dimension\n"
+        "    def close(self): _event('close')\n",
+        encoding="utf-8",
+    )
+    (implementation / "sleep_adapter.py").write_text(
+        "import os\n"
+        "import sqlite3\n"
+        "def run_sleep_cycle(**kwargs):\n"
+        "    path = os.environ.get('CRON_EVENTS')\n"
+        "    if path:\n"
+        "        with open(path, 'a') as handle: handle.write('run\\n')\n"
+        "    db_path = kwargs['db_path']\n"
+        "    with sqlite3.connect(db_path) as conn:\n"
+        "        orphans = conn.execute(\n"
+        "            'SELECT id FROM thought_nodes WHERE id NOT IN (SELECT node_id FROM embeddings)'\n"
+        "        ).fetchall()\n"
+        "        for (node_id,) in orphans:\n"
+        "            conn.execute(\n"
+        "                'INSERT INTO embeddings (node_id, vector, model, updated_at) VALUES (?, ?, ?, ?)',\n"
+        "                (node_id, b'\\x00' * 16, kwargs['embedding_model'], '2026-09-12T00:00:00'),\n"
+        "            )\n"
+        "        conn.commit()\n"
+        "    return {'status': 'completed', 'nodes_selected': len(orphans), 'orphans_embedded': len(orphans)}\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        provider_module, "__file__", str(implementation / "__init__.py")
+    )
+    provider = CashewMemoryProvider()
+    provider._hermes_home = hermes_home
+    provider._config = replace(
+        CashewConfig(),
+        sleep_cycles=True,
+        sleep_schedule="every 1h",
+        llm_aux_role=None,
+    )
+    provider._embedding_identity_ready = True
+    provider._register_sleep_cron()
+
+    db_path = hermes_home / "cashew" / "brain.db"
+    return hermes_home / "scripts" / "cashew-sleep-cycle.py", db_path
+
+
+@pytest.mark.parametrize(
+    ("host_config", "expected"),
+    [
+        ({"memory": {"provider": "cashew"}}, True),
+        ({"memory": {"provider": " cashew "}}, True),
+        ({"memory": {"provider": "cashew"}, "plugins": {"disabled": ["other"]}}, True),
+        ({"memory": {"provider": ""}}, False),
+        ({"memory": {"provider": None}}, False),
+        ({"memory": {}}, False),
+        ({}, False),
+        ({"memory": {"provider": "hindsight"}}, False),
+        (
+            {"memory": {"provider": "cashew"}, "plugins": {"disabled": ["cashew"]}},
+            False,
+        ),
+        (
+            {
+                "memory": {"provider": "cashew"},
+                "plugins": {"disabled": ["plugins/cashew"]},
+            },
+            False,
+        ),
+        (
+            {
+                "memory": {"provider": "cashew"},
+                "plugins": {"entries": {"cashew": {"enabled": False}}},
+            },
+            False,
+        ),
+        ({"memory": {"provider": "cashew"}, "plugins": "malformed"}, False),
+        ({"memory": {"provider": "cashew"}, "plugins": {"disabled": "cashew"}}, False),
+        ({"memory": {"provider": "cashew"}, "plugins": {"disabled": [42]}}, False),
+    ],
+)
+def test_is_memory_provider_active_checks_provider_selection_and_plugin_activation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host_config: dict,
+    expected: bool,
+) -> None:
+    """Host seam enforces both effective memory.provider selection and plugin activation."""
+    import contextvars
+
+    from plugins.memory.cashew.config import is_memory_provider_active
+
+    active_home: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
+        "test_active_home", default=None
+    )
+    constants = types.ModuleType("hermes_constants")
+    constants.set_hermes_home_override = lambda p: active_home.set(Path(p))
+    constants.reset_hermes_home_override = lambda token: active_home.reset(token)
+    hermes_cli = types.ModuleType("hermes_cli")
+    hermes_cli.__path__ = []  # type: ignore[attr-defined]
+    config_mod = types.ModuleType("hermes_cli.config")
+    config_mod.load_config_readonly = lambda: host_config
+
+    monkeypatch.setitem(sys.modules, "hermes_constants", constants)
+    monkeypatch.setitem(sys.modules, "hermes_cli", hermes_cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", config_mod)
+
+    assert is_memory_provider_active(tmp_path) is expected
+    assert active_home.get() is None
+
+
+def test_is_memory_provider_active_fails_closed_without_host_seam(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unavailable host seam or parked provider notice must never admit writes."""
+    from plugins.memory.cashew.config import is_memory_provider_active
+
+    monkeypatch.setitem(sys.modules, "hermes_constants", None)
+    assert is_memory_provider_active(tmp_path) is False
+
+
+def test_cron_skips_writes_when_memory_off_switched_or_disabled_and_resumes_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real cron regression for memory off, switching providers, disabling plugin, and re-enabling."""
+    import sqlite3
+
+    jobs_by_profile: dict[Path, list[dict]] = {}
+    profile_a = tmp_path / "profile-a"
+    profile_b = tmp_path / "profile-b"
+    host_stubs = tmp_path / "host-stubs"
+    _write_host_seam_stubs(host_stubs)
+
+    script_a, db_a = _install_real_config_profile(
+        profile_a, monkeypatch, jobs_by_profile
+    )
+    script_b, db_b = _install_real_config_profile(
+        profile_b, monkeypatch, jobs_by_profile
+    )
+    # Register an unrelated user job in profile A to ensure it is never touched.
+    import cron.jobs as cron_jobs
+
+    with cron_jobs.use_cron_store(profile_a):
+        unrelated = cron_jobs.create_job(
+            prompt="unrelated backup task",
+            schedule="every 24h",
+            name="unrelated-job",
+            no_agent=False,
+        )
+        initial_cashew_jobs = [
+            job
+            for job in cron_jobs.list_jobs(include_disabled=True)
+            if job.get("name") == "cashew-sleep-cycle"
+        ]
+    assert len(initial_cashew_jobs) == 1
+    initial_job_id = initial_cashew_jobs[0]["id"]
+
+    _seed_synthetic_orphan_db(db_a, "orphan-a", CashewConfig().embedding_model)
+    _seed_synthetic_orphan_db(db_b, "orphan-b", CashewConfig().embedding_model)
+    (profile_b / "config.yaml").write_text(
+        "memory:\n  provider: cashew\n", encoding="utf-8"
+    )
+
+    def _run_cron(
+        home: Path, script: Path, events_file: Path, *, with_host: bool = True
+    ) -> dict:
+        completed = subprocess.run(
+            [sys.executable, str(script)],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            cwd=tmp_path,
+            env={
+                "HERMES_HOME": str(home),
+                "PATH": os.defpath,
+                "PYTHONPATH": str(host_stubs) if with_host else "",
+                "CRON_EVENTS": str(events_file),
+            },
+        )
+        return json.loads(completed.stdout)
+
+    def _is_embedded(db: Path, node_id: str) -> bool:
+        with sqlite3.connect(db) as conn:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM embeddings WHERE node_id = ?", (node_id,)
+                ).fetchone()
+                is not None
+            )
+
+    # 1. `hermes memory off` (explicit empty provider and omitted provider)
+    #    plus switching providers and disabling the plugin must all skip writes.
+    for case_name, yaml_text in (
+        ("memory-off-empty", "memory:\n  provider: ''\n"),
+        ("memory-off-omitted", "memory: {}\n"),
+        ("switched-provider", "memory:\n  provider: hindsight\n"),
+        (
+            "plugin-disabled",
+            "memory:\n  provider: cashew\nplugins:\n  disabled:\n    - cashew\n",
+        ),
+        (
+            "plugin-entry-disabled",
+            "memory:\n  provider: cashew\nplugins:\n  entries:\n    cashew:\n      enabled: false\n",
+        ),
+    ):
+        (profile_a / "config.yaml").write_text(yaml_text, encoding="utf-8")
+        events_a = tmp_path / f"events-{case_name}"
+        assert _run_cron(profile_a, script_a, events_a) == {}
+        assert not events_a.exists()
+        assert not _is_embedded(db_a, "orphan-a")
+
+    # Missing host seam fails closed without mutating the graph.
+    (profile_a / "config.yaml").write_text(
+        "memory:\n  provider: cashew\n", encoding="utf-8"
+    )
+    events_no_host = tmp_path / "events-no-host"
+    assert _run_cron(profile_a, script_a, events_no_host, with_host=False) == {}
+    assert not events_no_host.exists()
+    assert not _is_embedded(db_a, "orphan-a")
+
+    # Parked provider notice from host plugins.memory also skips writes.
+    parked_stubs = tmp_path / "parked-stubs"
+    _write_host_seam_stubs(parked_stubs, parked_profiles={str(profile_a.resolve())})
+    events_parked = tmp_path / "events-parked"
+    parked_run = subprocess.run(
+        [sys.executable, str(script_a)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        cwd=tmp_path,
+        env={
+            "HERMES_HOME": str(profile_a),
+            "PATH": os.defpath,
+            "PYTHONPATH": str(parked_stubs),
+            "CRON_EVENTS": str(events_parked),
+        },
+    )
+    assert json.loads(parked_run.stdout) == {}
+    assert not events_parked.exists()
+    assert not _is_embedded(db_a, "orphan-a")
+
+    # 2. Other active profile B remains unaffected and embeds its own orphan.
+    events_b = tmp_path / "events-profile-b"
+    result_b = _run_cron(profile_b, script_b, events_b)
+    assert result_b["status"] == "completed"
+    assert result_b["orphans_embedded"] == 1
+    assert _is_embedded(db_b, "orphan-b")
+    assert not _is_embedded(db_a, "orphan-a")
+
+    # 3. Re-enable Cashew in profile A and re-initialize: owned job is adopted
+    #    without duplicates, unrelated job survives, and cron resumes writes.
+    (profile_a / "config.yaml").write_text(
+        "memory:\n  provider: cashew\n", encoding="utf-8"
+    )
+    implementation_a = (
+        profile_a / "plugins" / "cashew" / "plugins" / "memory" / "cashew"
+    )
+    monkeypatch.setattr(
+        provider_module, "__file__", str(implementation_a / "__init__.py")
+    )
+    re_enabled = CashewMemoryProvider()
+    re_enabled._hermes_home = profile_a
+    re_enabled._config = replace(
+        CashewConfig(),
+        sleep_cycles=True,
+        sleep_schedule="every 1h",
+        llm_aux_role=None,
+    )
+    re_enabled._embedding_identity_ready = True
+    re_enabled._register_sleep_cron()
+
+    with cron_jobs.use_cron_store(profile_a):
+        all_a = cron_jobs.list_jobs(include_disabled=True)
+    cashew_a = [job for job in all_a if job.get("name") == "cashew-sleep-cycle"]
+    assert len(cashew_a) == 1
+    assert cashew_a[0]["id"] == initial_job_id
+    assert any(job["id"] == unrelated["id"] for job in all_a)
+
+    events_resumed = tmp_path / "events-resumed"
+    result_a = _run_cron(profile_a, script_a, events_resumed)
+    assert result_a["status"] == "completed"
+    assert result_a["orphans_embedded"] == 1
+    assert events_resumed.read_text().splitlines() == ["start", "run", "close"]
+    assert _is_embedded(db_a, "orphan-a")
+
+
+def test_cron_rechecks_provider_activation_after_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Turning Cashew off while supervisor starts must block writes at admission."""
+    from contextlib import contextmanager
+
+    hermes_home = tmp_path / "profile"
+    hermes_home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+    checks = iter([True, False])
+    closed = []
+    sleep_calls = []
+
+    class Config:
+        cashew_db_path = "cashew/brain.db"
+        sleep_max_nodes = 10
+        embedding_model = "model-a"
+        embedding_device = "cpu"
+        sleep_cycles = True
+        sleep_schedule = "every 1h"
+
+    class Supervisor:
+        dimension = 4
+        generation = "gen-1"
+
+        def __init__(self, **_kwargs):
+            pass
+
+        def start(self):
+            return self.dimension
+
+        def close(self):
+            closed.append(True)
+
+    @contextmanager
+    def admit_operation(**_kwargs):
+        yield None
+
+    config_module = types.SimpleNamespace(
+        load_effective_config_snapshot=lambda _home, _snapshot: Config(),
+        is_memory_provider_active=lambda _home: next(checks),
+        resolve_db_path=lambda home, raw: Path(home) / raw,
+        resolve_model_fn=lambda **_kwargs: None,
+    )
+    sleep_module = types.SimpleNamespace(
+        __package__="toctou_fixture",
+        run_sleep_cycle=lambda **kwargs: sleep_calls.append(kwargs),
+    )
+    modules = {
+        "toctou_fixture.log_filter": types.SimpleNamespace(
+            acquire_provider_scrub_filters=lambda: None,
+            release_provider_scrub_filters=lambda: None,
+        ),
+        "toctou_fixture.embedding_process": types.SimpleNamespace(
+            EmbeddingSupervisor=Supervisor
+        ),
+        "toctou_fixture.admission": types.SimpleNamespace(
+            admit_operation=admit_operation,
+            OperationAdmissionError=RuntimeError,
+        ),
+        "toctou_fixture.locking": types.SimpleNamespace(
+            guard_sqlite_journal=lambda _conn: "delete",
+            MaintenanceLockAcquisitionError=OSError,
+            SQLiteWALUnsupportedError=RuntimeError,
+        ),
+    }
+
+    monkeypatch.setattr(
+        sleep_cron_script,
+        "_load_profile_modules",
+        lambda _home: (config_module, sleep_module, {"config": {}}),
+    )
+    monkeypatch.setattr(
+        sleep_cron_script.importlib, "import_module", lambda name: modules[name]
+    )
+
+    sleep_cron_script.main()
+
+    assert json.loads(capsys.readouterr().out) == {}
+    assert sleep_calls == []
+    assert closed == [True]

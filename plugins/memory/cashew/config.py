@@ -625,6 +625,129 @@ def _raw_role_mapping(role: str) -> bool:
     return True
 
 
+def _is_plugin_disabled(plugins: Any, spellings: frozenset[str]) -> bool:
+    """Return True when ``plugins`` disables ``spellings`` or is malformed."""
+    if not isinstance(plugins, dict):
+        return True
+    disabled = plugins.get("disabled")
+    if disabled is not None:
+        if not isinstance(disabled, list) or any(
+            not isinstance(item, str) for item in disabled
+        ):
+            return True
+        if spellings & {item.strip() for item in disabled if item.strip()}:
+            return True
+    entries = plugins.get("entries")
+    if entries is None:
+        return False
+    if not isinstance(entries, dict):
+        return True
+    for name in spellings:
+        entry = entries.get(name)
+        if entry is None:
+            continue
+        if not isinstance(entry, dict) or entry.get("enabled") is False:
+            return True
+    return False
+
+
+def _is_provider_config_active(
+    raw: Any,
+    provider_name: str = "cashew",
+    plugin_spellings: frozenset[str] | None = None,
+) -> bool:
+    """Return True only when host config selects and activates ``provider_name``.
+
+    Fails closed on missing, empty, or malformed host config sections so
+    scheduled maintenance never writes while the provider is off, replaced by
+    another provider, or explicitly disabled as a plugin.
+    """
+    if not isinstance(raw, dict):
+        return False
+    memory = raw.get("memory")
+    if not isinstance(memory, dict):
+        return False
+    selected = memory.get("provider")
+    if not isinstance(selected, str) or selected.strip() != provider_name:
+        return False
+
+    spellings = plugin_spellings or frozenset(
+        {provider_name, f"plugins/{provider_name}"}
+    )
+    plugins = raw.get("plugins")
+    if plugins is not None and _is_plugin_disabled(plugins, spellings):
+        return False
+    return True
+
+
+def is_memory_provider_active(
+    hermes_home: str | os.PathLike[str],
+    provider_name: str = "cashew",
+) -> bool:
+    """Check Hermes profile config through the host seam for active selection.
+
+    Returns True only when the target Hermes profile selects ``provider_name``
+    as its effective ``memory.provider`` and does not park or disable the
+    plugin. Fails closed when the host profile scope or config reader is
+    unavailable or raises.
+    """
+    try:
+        from hermes_constants import (
+            reset_hermes_home_override,
+            set_hermes_home_override,
+        )
+    except Exception:
+        logger.debug(
+            "Cashew provider activation check could not scope the Hermes profile "
+            "(reason=profile_scope_unavailable)"
+        )
+        return False
+
+    token = set_hermes_home_override(pathlib.Path(hermes_home))
+    try:
+        try:
+            import hermes_cli.config as host_config
+
+            reader = getattr(host_config, "load_config_readonly", None) or getattr(
+                host_config, "read_raw_config_readonly", None
+            )
+            if not callable(reader):
+                logger.debug(
+                    "Cashew provider activation check found no readonly host config reader "
+                    "(reason=profile_config_unavailable)"
+                )
+                return False
+            raw = reader()
+        except Exception:
+            logger.debug(
+                "Cashew provider activation check could not read the active Hermes profile "
+                "(reason=profile_config_unavailable)"
+            )
+            return False
+
+        if not _is_provider_config_active(raw, provider_name=provider_name):
+            return False
+
+        try:
+            import plugins.memory as host_memory_plugins
+
+            parked_notice = getattr(host_memory_plugins, "parked_provider_notice", None)
+            if callable(parked_notice) and parked_notice(provider_name):
+                return False
+        except ImportError:
+            pass
+        except Exception:
+            logger.debug(
+                "Cashew provider activation check failed on host plugin activation seam "
+                "(reason=plugin_activation_unavailable)"
+            )
+            return False
+
+        return True
+    finally:
+        reset_hermes_home_override(token)
+
+
 def _trim_auxiliary_prompt(prompt: str) -> str:
     """Keep instructions and recent context within the fixed provider budget."""
     if len(prompt) <= _AUXILIARY_PROMPT_LIMIT:

@@ -651,6 +651,115 @@ def _exercise_real_host(mode: str, hermes_source: Path, plugin_source: Path) -> 
             == 1
         )
 
+        # Issue #276: turning memory off, switching providers, or disabling
+        # the Cashew plugin must skip graph writes while preserving unrelated
+        # jobs and other profiles; re-enabling Cashew must adopt the owned job.
+        from cron.jobs import create_job, use_cron_store
+
+        unrelated = create_job(
+            prompt="unrelated maintenance check",
+            schedule="every 24h",
+            name="unrelated-user-job",
+            no_agent=False,
+        )
+        other_home = temp_root / "other-profile"
+        other_home.mkdir(parents=True, exist_ok=True)
+        with use_cron_store(other_home):
+            create_job(
+                prompt="other profile job",
+                schedule="every 24h",
+                name="other-profile-job",
+                no_agent=False,
+            )
+
+        with sqlite3.connect(str(provider._db_path)) as connection:
+            connection.execute(
+                "INSERT INTO thought_nodes (id, content, node_type, domain, timestamp) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    "integration-node-inactive",
+                    "should not be embedded while Cashew is inactive",
+                    "fact",
+                    "integration",
+                    "2026-09-12T00:01:00",
+                ),
+            )
+            connection.commit()
+
+        for inactive_yaml in (
+            "memory:\n  provider: ''\n",
+            "memory:\n  provider: hindsight\n",
+            "memory:\n  provider: cashew\nplugins:\n  disabled:\n    - cashew\n",
+        ):
+            (home / "config.yaml").write_text(inactive_yaml, encoding="utf-8")
+            inactive_run = subprocess.run(
+                [str(child_python), str(script_path)],
+                cwd=temp_root,
+                env=cron_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert inactive_run.returncode == 0, inactive_run.stderr
+            assert json.loads(inactive_run.stdout) == {}, inactive_run.stdout
+            with sqlite3.connect(str(provider._db_path)) as connection:
+                assert (
+                    connection.execute(
+                        "SELECT 1 FROM embeddings WHERE node_id = ?",
+                        ("integration-node-inactive",),
+                    ).fetchone()
+                    is None
+                )
+
+        # Re-enable Cashew and re-initialize; the owned schedule stays coherent
+        # (no duplicate) and the cron script resumes embedding eligible rows.
+        _write_profile(home)
+        re_enabled_provider = load_memory_provider("cashew", register_skills=False)
+        assert re_enabled_provider is not None
+        re_enabled_manager = MemoryManager(external_prefetch_timeout=2.0)
+        re_enabled_manager.add_provider(re_enabled_provider)
+        re_enabled_manager.initialize_all(
+            "integration-session-reenabled",
+            hermes_home=str(home),
+            platform="integration",
+            agent_context="primary",
+        )
+        try:
+            cashew_jobs = [
+                job
+                for job in list_jobs(include_disabled=True)
+                if job.get("name") == "cashew-sleep-cycle"
+            ]
+            assert len(cashew_jobs) == 1, cashew_jobs
+            assert cashew_jobs[0]["id"] == jobs[0]["id"]
+            assert any(
+                job.get("id") == unrelated["id"]
+                for job in list_jobs(include_disabled=True)
+            )
+            with use_cron_store(other_home):
+                assert [
+                    job.get("name") for job in list_jobs(include_disabled=True)
+                ] == ["other-profile-job"]
+
+            resumed = subprocess.run(
+                [str(child_python), str(script_path)],
+                cwd=temp_root,
+                env=cron_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert resumed.returncode == 0, resumed.stderr
+            resumed_payload = _parse_cron_result(resumed.stdout)
+            assert resumed_payload.get("orphans_embedded", 0) >= 1, resumed_payload
+            with sqlite3.connect(str(provider._db_path)) as connection:
+                assert connection.execute(
+                    "SELECT LENGTH(vector) FROM embeddings WHERE node_id = ?",
+                    ("integration-node-inactive",),
+                ).fetchone() == (384 * 4,)
+        finally:
+            re_enabled_manager.shutdown_all()
+
 
 def _run_child(
     mode: str, hermes_source: Path, plugin_source: Path, hermes_archive: Path | None

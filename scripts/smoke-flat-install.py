@@ -79,6 +79,38 @@ def _install_bounded_runtime_fakes(implementation: Path, marker: Path) -> None:
     marker.unlink(missing_ok=True)
 
 
+def _install_host_config_stub(stub_root: Path) -> None:
+    """Provide the minimal Hermes host seam for standalone flat smoke runs."""
+    (stub_root / "hermes_constants.py").write_text(
+        "import contextvars\n"
+        "from pathlib import Path\n"
+        "_ACTIVE_HOME = contextvars.ContextVar('smoke_hermes_home', default=None)\n"
+        "def set_hermes_home_override(path):\n"
+        "    return _ACTIVE_HOME.set(Path(path))\n"
+        "def reset_hermes_home_override(token):\n"
+        "    _ACTIVE_HOME.reset(token)\n"
+        "def get_hermes_home():\n"
+        "    return _ACTIVE_HOME.get()\n",
+        encoding="utf-8",
+    )
+    cli_dir = stub_root / "hermes_cli"
+    cli_dir.mkdir(parents=True, exist_ok=True)
+    (cli_dir / "__init__.py").write_text("", encoding="utf-8")
+    (cli_dir / "config.py").write_text(
+        "import yaml\n"
+        "from hermes_constants import get_hermes_home\n"
+        "def read_raw_config_readonly():\n"
+        "    home = get_hermes_home()\n"
+        "    if home is None:\n"
+        "        return {}\n"
+        "    path = home / 'config.yaml'\n"
+        "    if not path.is_file():\n"
+        "        return {}\n"
+        "    return yaml.safe_load(path.read_text(encoding='utf-8')) or {}\n",
+        encoding="utf-8",
+    )
+
+
 def _seed_runtime_identity(hermes_home: Path) -> Path:
     db_path = hermes_home / "cashew" / "brain.db"
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -130,13 +162,19 @@ def main() -> int:
     implementation = flat_root / "plugins" / "memory" / "cashew"
     _install_bounded_runtime_fakes(implementation, runtime_marker)
     _seed_runtime_identity(hermes_home)
+    host_stubs = hermes_home.parent / "host-stubs"
+    host_stubs.mkdir(parents=True, exist_ok=True)
+    _install_host_config_stub(host_stubs)
+    (hermes_home / "config.yaml").write_text(
+        "memory:\n  provider: cashew\n", encoding="utf-8"
+    )
     completed = subprocess.run(
         [sys.executable, str(script)],
         cwd=hermes_home.parent,
         env={
             **os.environ,
             "HERMES_HOME": str(hermes_home),
-            "PYTHONPATH": "",
+            "PYTHONPATH": str(host_stubs),
             "CASHEW_CRON_SMOKE_MARKER": str(runtime_marker),
         },
         capture_output=True,

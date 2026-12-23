@@ -147,6 +147,20 @@ hermes gateway restart
 hermes memory status
 ```
 
+If Cashew is inactive in a profile (for example after `hermes memory off`,
+switching memory providers, or disabling the plugin), reconcile any existing
+profile-owned sleep cron job and generated script in place without re-enabling
+Cashew:
+
+```bash
+python -m plugins.memory.cashew.cron_reconcile --hermes-home "$HERMES_HOME"
+```
+
+This refreshes only the profile-owned `cashew-sleep-cycle` job and its script,
+leaves unrelated jobs and other profiles untouched, and is a no-op when the
+profile has no Cashew-owned job. Existing pre-upgrade scripts also reconcile
+themselves and skip graph writes when Cashew is inactive on their next tick.
+
 `hermes update` and environment rebuilds retain the engine as part of the plugin;
 there is no separately installed source dependency to restore. A catalog pin may
 need to advance before a catalog installation selects a newly merged fix. Updating

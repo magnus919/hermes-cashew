@@ -27,6 +27,8 @@ import threading
 from collections.abc import Iterator
 from typing import Any, Callable, cast
 
+import yaml
+
 logger = logging.getLogger(__name__)
 
 _AUXILIARY_PROMPT_LIMIT = 32_000
@@ -680,6 +682,26 @@ def _is_provider_config_active(
     return True
 
 
+def _validate_host_config_file(config_path: pathlib.Path) -> bool:
+    """Fail closed if an existing host config.yaml cannot be read or parsed.
+
+    Pinned Hermes ``load_config_readonly()`` can retain a stale last-known-good
+    snapshot in-process when ``config.yaml`` becomes unparseable, and its
+    ``(mtime_ns, size)`` cache can serve a cached entry if permissions change
+    without altering mtime or size. Validating the current file directly
+    ensures maintenance never proceeds when current configuration cannot be
+    reliably validated, without creating ``.corrupt.*.bak`` side effects.
+    """
+    if not os.path.lexists(config_path):
+        return True
+    try:
+        with open(config_path, encoding="utf-8") as handle:
+            parsed = yaml.safe_load(handle)
+    except Exception:
+        return False
+    return parsed is None or isinstance(parsed, dict)
+
+
 def is_memory_provider_active(
     hermes_home: str | os.PathLike[str],
     provider_name: str = "cashew",
@@ -689,7 +711,8 @@ def is_memory_provider_active(
     Returns True only when the target Hermes profile selects ``provider_name``
     as its effective ``memory.provider`` and does not park or disable the
     plugin. Fails closed when the host profile scope or config reader is
-    unavailable or raises.
+    unavailable, raises, cannot validate the current ``config.yaml``, or
+    reports an active config parse failure (last-known-good fallback).
     """
     try:
         from hermes_constants import (
@@ -703,10 +726,24 @@ def is_memory_provider_active(
         )
         return False
 
-    token = set_hermes_home_override(pathlib.Path(hermes_home))
+    home_path = pathlib.Path(hermes_home)
+    token = set_hermes_home_override(home_path)
     try:
         try:
             import hermes_cli.config as host_config
+
+            config_path_fn = getattr(host_config, "get_config_path", None)
+            config_path = (
+                pathlib.Path(config_path_fn())
+                if callable(config_path_fn)
+                else home_path / "config.yaml"
+            )
+            if not _validate_host_config_file(config_path):
+                logger.debug(
+                    "Cashew provider activation check failed on current config.yaml "
+                    "(reason=profile_config_invalid)"
+                )
+                return False
 
             reader = getattr(host_config, "load_config_readonly", None) or getattr(
                 host_config, "read_raw_config_readonly", None
@@ -718,6 +755,15 @@ def is_memory_provider_active(
                 )
                 return False
             raw = reader()
+            parse_failure_probe = getattr(
+                host_config, "get_active_config_parse_failure", None
+            )
+            if callable(parse_failure_probe) and parse_failure_probe():
+                logger.debug(
+                    "Cashew provider activation check refused last-known-good config "
+                    "(reason=profile_config_parse_failure)"
+                )
+                return False
         except Exception:
             logger.debug(
                 "Cashew provider activation check could not read the active Hermes profile "
@@ -1043,6 +1089,58 @@ def effective_config_snapshot(config: CashewConfig) -> dict[str, Any]:
     return dataclasses.asdict(config)
 
 
+def _validate_effective_config_snapshot(
+    home: pathlib.Path, snapshot: Any
+) -> CashewConfig:
+    """Validate a complete effective-config snapshot without cron side effects."""
+    if not isinstance(snapshot, dict) or set(snapshot) != set(DEFAULTS):
+        raise ValueError("Cashew cron configuration snapshot is malformed")
+    values = {key: snapshot[key] for key in DEFAULTS}
+    return CashewConfig(**_validate_config_values(values, home))
+
+
+def _reconcile_and_guard_legacy_cron_snapshot(
+    home: pathlib.Path, config: CashewConfig
+) -> CashewConfig:
+    """Protect upgraded profiles whose on-disk cron script predates the active check.
+
+    When a user upgrades Cashew while the provider is inactive in Hermes,
+    ``initialize()`` is not called and the previously generated script in
+    ``$HERMES_HOME/scripts/cashew-sleep-cycle.py`` may lack the host activation
+    check. On its next tick (which imports this upgraded module under
+    ``_hermes_cashew_cron_impl``), reconcile the existing owned job/script in
+    place and fail closed before the legacy script starts an embedding worker
+    or writes to the graph.
+    """
+    script_dest = home / "scripts" / "cashew-sleep-cycle.py"
+    try:
+        is_legacy_script = (
+            script_dest.is_file()
+            and "is_memory_provider_active"
+            not in script_dest.read_text(encoding="utf-8")
+        )
+    except OSError:
+        is_legacy_script = False
+
+    if not is_legacy_script:
+        return config
+
+    try:
+        from .cron_reconcile import reconcile_existing_sleep_cron
+
+        reconcile_existing_sleep_cron(
+            home, implementation=pathlib.Path(__file__).parent.resolve()
+        )
+    except Exception:
+        logger.debug(
+            "Cashew legacy cron script self-reconciliation skipped", exc_info=True
+        )
+
+    if not is_memory_provider_active(home):
+        return dataclasses.replace(config, sleep_cycles=False)
+    return config
+
+
 def load_effective_config_snapshot(
     hermes_home: str | os.PathLike[str], snapshot: Any
 ) -> CashewConfig:
@@ -1052,10 +1150,11 @@ def load_effective_config_snapshot(
     mapping would make an old or hand-edited generated cron script silently
     acquire defaults that its registering provider did not use.
     """
-    if not isinstance(snapshot, dict) or set(snapshot) != set(DEFAULTS):
-        raise ValueError("Cashew cron configuration snapshot is malformed")
-    values = {key: snapshot[key] for key in DEFAULTS}
-    return CashewConfig(**_validate_config_values(values, pathlib.Path(hermes_home)))
+    home = pathlib.Path(hermes_home)
+    config = _validate_effective_config_snapshot(home, snapshot)
+    if __package__ == "_hermes_cashew_cron_impl":
+        return _reconcile_and_guard_legacy_cron_snapshot(home, config)
+    return config
 
 
 def generate_default_config(hermes_home: str | os.PathLike[str]) -> pathlib.Path:

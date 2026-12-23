@@ -301,3 +301,118 @@ def test_tampered_cron_template_does_not_install_script_or_job(
     assert "sleep: failed to register cron job" in caplog.text
     assert "error=RuntimeError" in caplog.text
     assert "cron script template is invalid" not in caplog.text
+
+
+def test_reconcile_existing_sleep_cron_upgrades_inactive_profile_without_touching_others(
+    tmp_path, monkeypatch
+):
+    """Supported upgrade path refreshes owned script/job even when Cashew is inactive."""
+    from plugins.memory.cashew.cron_reconcile import main as reconcile_cli_main
+    from plugins.memory.cashew.cron_reconcile import reconcile_existing_sleep_cron
+
+    profile_a = tmp_path / "profile-a"
+    profile_b = tmp_path / "profile-b"
+    profile_a.mkdir()
+    profile_b.mkdir()
+    (profile_a / "config.yaml").write_text("memory:\n  provider: ''\n", encoding="utf-8")
+
+    # Register an initial job & script in profile_a with custom sleep_max_nodes
+    jobs_a = [_owned_job(profile_a, "owned-1", "every 6h"), _owned_job(profile_a, "owned-dup", "every 6h")]
+    unrelated_a = {"id": "user-job", "name": "user-daily", "schedule": "every 24h"}
+    other_profile_job = _owned_job(profile_b, "other-owned", "every 12h")
+    jobs_a.append(unrelated_a)
+    jobs_by_home = {profile_a: jobs_a, profile_b: [other_profile_job]}
+
+    removed_calls: list[tuple[Path, str]] = []
+    active_store: list[Path] = []
+    package = types.ModuleType("cron")
+    package.__path__ = []
+    module = types.ModuleType("cron.jobs")
+
+    @contextmanager
+    def use_cron_store(home):
+        active_store.append(Path(home))
+        try:
+            yield
+        finally:
+            active_store.pop()
+
+    def list_jobs(*, include_disabled: bool = False):
+        del include_disabled
+        return list(jobs_by_home.get(active_store[-1], []))
+
+    def remove_job(job_id: str):
+        home = active_store[-1]
+        removed_calls.append((home, job_id))
+        jobs_by_home[home] = [j for j in jobs_by_home[home] if j.get("id") != job_id]
+
+    module.use_cron_store = use_cron_store
+    module.list_jobs = list_jobs
+    module.remove_job = remove_job
+    module.parse_schedule = lambda schedule: schedule
+    module.update_job = lambda *_args: None
+    module.create_job = lambda **_kwargs: (_ for _ in ()).throw(
+        AssertionError("reconcile_existing_sleep_cron must not create new jobs")
+    )
+    monkeypatch.setitem(sys.modules, "cron", package)
+    monkeypatch.setitem(sys.modules, "cron.jobs", module)
+
+    provider_a = _provider(profile_a, sleep_max_nodes=42, sleep_schedule="every 6h")
+    # Write a pre-upgrade script carrying the valid v2 marker (snapshot sleep_max_nodes=42)
+    from plugins.memory.cashew.cron_reconcile import installation_marker, render_script
+
+    impl = Path(provider_module.__file__).parent.resolve()
+    marker = installation_marker(profile_a, impl, provider_a._config)
+    template = (impl / "sleep_cron_script.py").read_text(encoding="utf-8")
+    legacy_template = template.replace(
+        "        if not config_module.is_memory_provider_active(hermes_home):\n"
+        "            print(json.dumps({}))\n"
+        "            return\n",
+        "",
+    ).replace(
+        "                if not config_module.is_memory_provider_active(hermes_home):\n"
+        '                    raise _CronAdmissionError("Cashew memory provider is inactive")\n',
+        "",
+    )
+    script_a = profile_a / "scripts" / CRON_SCRIPT_NAME
+    script_a.parent.mkdir(parents=True)
+    script_a.write_text(render_script(legacy_template, marker), encoding="utf-8")
+    assert "is_memory_provider_active" not in script_a.read_text(encoding="utf-8")
+
+    result = reconcile_existing_sleep_cron(profile_a, implementation=impl)
+
+    assert result == {
+        "status": "reconciled",
+        "job_id": "owned-1",
+        "script_updated": True,
+        "jobs_removed": 1,
+    }
+    refreshed = script_a.read_text(encoding="utf-8")
+    assert "is_memory_provider_active" in refreshed
+    assert "'sleep_max_nodes': 42" in refreshed
+    assert removed_calls == [(profile_a, "owned-dup")]
+    assert [j["id"] for j in jobs_by_home[profile_a]] == ["owned-1", "user-job"]
+    assert [j["id"] for j in jobs_by_home[profile_b]] == ["other-owned"]
+
+    # Second run is idempotent and CLI entrypoint reports script_updated=False.
+    assert reconcile_cli_main(["--hermes-home", str(profile_a)]) == 0
+
+
+def test_reconcile_existing_sleep_cron_noop_when_no_owned_job(tmp_path, monkeypatch):
+    from plugins.memory.cashew.cron_reconcile import main as reconcile_cli_main
+    from plugins.memory.cashew.cron_reconcile import reconcile_existing_sleep_cron
+
+    unrelated = {"id": "user-only", "name": "backup", "schedule": "every 24h"}
+    _install_fake_cron(monkeypatch, [unrelated])
+    result = reconcile_existing_sleep_cron(tmp_path)
+
+    assert result == {
+        "status": "noop",
+        "reason": "no_owned_job",
+        "job_id": None,
+        "script_updated": False,
+        "jobs_removed": 0,
+    }
+    assert not (tmp_path / "scripts" / CRON_SCRIPT_NAME).exists()
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    assert reconcile_cli_main([]) == 2

@@ -1071,3 +1071,169 @@ def test_cron_rechecks_provider_activation_after_admission(
     assert json.loads(capsys.readouterr().out) == {}
     assert sleep_calls == []
     assert closed == [True]
+
+
+def test_activation_check_refuses_last_known_good_fallback_on_corrupt_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fail closed when host config reader serves LKG after config.yaml breaks."""
+    from plugins.memory.cashew.config import is_memory_provider_active
+
+    home = tmp_path / "profile"
+    home.mkdir()
+    config_yaml = home / "config.yaml"
+    config_yaml.write_text("memory:\n  provider: cashew\n", encoding="utf-8")
+
+    state = {"parse_failure": None}
+
+    hermes_constants = types.ModuleType("hermes_constants")
+    hermes_constants.set_hermes_home_override = lambda p: Path(p)
+    hermes_constants.reset_hermes_home_override = lambda _tok: None
+
+    hermes_cli = types.ModuleType("hermes_cli")
+    hermes_cli.__path__ = []
+    hermes_cli_config = types.ModuleType("hermes_cli.config")
+    hermes_cli_config.get_config_path = lambda: config_yaml
+    # Always returns stale LKG "cashew" just like pinned Hermes on parse failure.
+    hermes_cli_config.load_config_readonly = lambda: {"memory": {"provider": "cashew"}}
+    hermes_cli_config.get_active_config_parse_failure = lambda: state["parse_failure"]
+
+    monkeypatch.setitem(sys.modules, "hermes_constants", hermes_constants)
+    monkeypatch.setitem(sys.modules, "hermes_cli", hermes_cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", hermes_cli_config)
+
+    assert is_memory_provider_active(home) is True
+
+    # Host reports an active parse failure while still serving LKG: must fail closed.
+    state["parse_failure"] = "yaml syntax error"
+    assert is_memory_provider_active(home) is False
+
+    # Corrupt YAML on disk fails closed even if host parse-failure probe is cleared.
+    state["parse_failure"] = None
+    config_yaml.write_text("memory: [unclosed\n", encoding="utf-8")
+    assert is_memory_provider_active(home) is False
+
+    # Non-mapping YAML root fails closed even when host serves LKG.
+    config_yaml.write_text("- cashew\n", encoding="utf-8")
+    assert is_memory_provider_active(home) is False
+
+
+def test_legacy_pre_upgrade_script_skips_writes_and_reconciles_when_inactive(
+    tmp_path: Path,
+) -> None:
+    """An already-installed pre-upgrade script skips writes and upgrades itself."""
+    from plugins.memory.cashew.cron_reconcile import (
+        CRON_SCRIPT_NAME,
+        installation_marker,
+        render_script,
+    )
+
+    home = tmp_path / "profile"
+    home.mkdir()
+    (home / "config.yaml").write_text("memory:\n  provider: ''\n", encoding="utf-8")
+
+    # Install a flat layout with the upgraded config.py + cron_reconcile.py
+    # and fake embedding/sleep modules that record if they are ever invoked.
+    flat_root = home / "plugins" / "cashew"
+    impl = flat_root / "plugins" / "memory" / "cashew"
+    impl.mkdir(parents=True)
+    source_pkg = Path(__file__).parents[1] / "plugins" / "memory" / "cashew"
+    for filename in ("config.py", "cron_reconcile.py", "sleep_cron_script.py", "log_filter.py"):
+        (impl / filename).write_text(
+            (source_pkg / filename).read_text(encoding="utf-8"), encoding="utf-8"
+        )
+    events_log = tmp_path / "legacy-events"
+    (impl / "embedding_worker.py").write_text("", encoding="utf-8")
+    (impl / "embedding_process.py").write_text(
+        "from pathlib import Path\n"
+        f"EVENTS = Path({str(events_log)!r})\n"
+        "class EmbeddingSupervisor:\n"
+        "    def __init__(self, **_kwargs): self.dimension = 4; self.generation = 'g'\n"
+        "    def start(self):\n"
+        "        with EVENTS.open('a') as f: f.write('start\\n')\n"
+        "    def close(self): pass\n",
+        encoding="utf-8",
+    )
+    (impl / "sleep_adapter.py").write_text(
+        "from pathlib import Path\n"
+        f"EVENTS = Path({str(events_log)!r})\n"
+        "def run_sleep_cycle(**_kwargs):\n"
+        "    with EVENTS.open('a') as f: f.write('run\\n')\n"
+        "    return {'status': 'completed'}\n",
+        encoding="utf-8",
+    )
+    (impl / "admission.py").write_text(
+        "from contextlib import contextmanager\n"
+        "class OperationAdmissionError(RuntimeError): pass\n"
+        "@contextmanager\n"
+        "def admit_operation(**_kwargs): yield None\n",
+        encoding="utf-8",
+    )
+    (impl / "locking.py").write_text(
+        "class MaintenanceLockAcquisitionError(RuntimeError): pass\n"
+        "class SQLiteWALUnsupportedError(RuntimeError): pass\n"
+        "def guard_sqlite_journal(_conn): return 'delete'\n",
+        encoding="utf-8",
+    )
+
+    from plugins.memory.cashew.config import CashewConfig
+
+    marker = installation_marker(home, impl.resolve(), CashewConfig())
+    upgraded_template = (impl / "sleep_cron_script.py").read_text(encoding="utf-8")
+    legacy_template = upgraded_template.replace(
+        "        if not config_module.is_memory_provider_active(hermes_home):\n"
+        "            print(json.dumps({}))\n"
+        "            return\n",
+        "",
+    ).replace(
+        "                if not config_module.is_memory_provider_active(hermes_home):\n"
+        '                    raise _CronAdmissionError("Cashew memory provider is inactive")\n',
+        "",
+    )
+    script = home / "scripts" / CRON_SCRIPT_NAME
+    script.parent.mkdir(parents=True)
+    script.write_text(render_script(legacy_template, marker), encoding="utf-8")
+    assert "is_memory_provider_active" not in script.read_text(encoding="utf-8")
+
+    host_stubs = tmp_path / "host-stubs"
+    _write_host_seam_stubs(host_stubs)
+    # Also supply minimal cron.jobs stub returning one owned job for this profile.
+    cron_pkg = host_stubs / "cron"
+    cron_pkg.mkdir(parents=True)
+    (cron_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (cron_pkg / "jobs.py").write_text(
+        "from contextlib import nullcontext\n"
+        "import hashlib\n"
+        "from pathlib import Path\n"
+        "from hermes_constants import get_hermes_home\n"
+        "_ACTIVE = None\n"
+        "def use_cron_store(home):\n"
+        "    global _ACTIVE\n"
+        "    _ACTIVE = Path(home)\n"
+        "    return nullcontext()\n"
+        "def list_jobs(*, include_disabled=False):\n"
+        "    home = _ACTIVE or get_hermes_home()\n"
+        "    pid = hashlib.sha256(str(home.resolve()).encode()).hexdigest()[:16]\n"
+        "    return [{'id': 'owned-legacy', 'name': 'cashew-sleep-cycle', 'script': 'cashew-sleep-cycle.py', "
+        "'prompt': f'hermes-cashew sleep cycle [{pid}]', 'no_agent': True, 'repeat': None}]\n"
+        "def remove_job(_job_id): pass\n",
+        encoding="utf-8",
+    )
+
+    completed = subprocess.run(
+        [sys.executable, str(script)],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "HERMES_HOME": str(home),
+            "PYTHONPATH": str(host_stubs),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout) == {}
+    assert not events_log.exists()
+    assert "is_memory_provider_active" in script.read_text(encoding="utf-8")

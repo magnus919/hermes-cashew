@@ -303,8 +303,9 @@ def test_tampered_cron_template_does_not_install_script_or_job(
     assert "cron script template is invalid" not in caplog.text
 
 
+@pytest.mark.parametrize("mismatch", [False, True])
 def test_reconcile_existing_sleep_cron_upgrades_inactive_profile_without_touching_others(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mismatch
 ):
     """Supported upgrade path refreshes owned script/job even when Cashew is inactive."""
     from plugins.memory.cashew.cron_reconcile import main as reconcile_cli_main
@@ -314,10 +315,15 @@ def test_reconcile_existing_sleep_cron_upgrades_inactive_profile_without_touchin
     profile_b = tmp_path / "profile-b"
     profile_a.mkdir()
     profile_b.mkdir()
-    (profile_a / "config.yaml").write_text("memory:\n  provider: ''\n", encoding="utf-8")
+    (profile_a / "config.yaml").write_text(
+        "memory:\n  provider: ''\n", encoding="utf-8"
+    )
 
     # Register an initial job & script in profile_a with custom sleep_max_nodes
-    jobs_a = [_owned_job(profile_a, "owned-1", "every 6h"), _owned_job(profile_a, "owned-dup", "every 6h")]
+    jobs_a = [
+        _owned_job(profile_a, "owned-1", "every 6h"),
+        _owned_job(profile_a, "owned-dup", "every 6h"),
+    ]
     unrelated_a = {"id": "user-job", "name": "user-daily", "schedule": "every 24h"}
     other_profile_job = _owned_job(profile_b, "other-owned", "every 12h")
     jobs_a.append(unrelated_a)
@@ -376,8 +382,20 @@ def test_reconcile_existing_sleep_cron_upgrades_inactive_profile_without_touchin
     )
     script_a = profile_a / "scripts" / CRON_SCRIPT_NAME
     script_a.parent.mkdir(parents=True)
+    if mismatch:
+        marker["config"]["sleep_max_nodes"] = 43
     script_a.write_text(render_script(legacy_template, marker), encoding="utf-8")
     assert "is_memory_provider_active" not in script_a.read_text(encoding="utf-8")
+
+    if mismatch:
+        original = script_a.read_bytes()
+        result = reconcile_existing_sleep_cron(profile_a, implementation=impl)
+        assert result["status"] == "failed"
+        assert result["reason"] == "snapshot_identity_mismatch"
+        assert script_a.read_bytes() == original
+        assert removed_calls == []
+        assert reconcile_cli_main(["--hermes-home", str(profile_a)]) == 1
+        return
 
     result = reconcile_existing_sleep_cron(profile_a, implementation=impl)
 

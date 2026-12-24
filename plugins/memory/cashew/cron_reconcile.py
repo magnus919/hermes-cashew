@@ -162,14 +162,19 @@ def _read_script_marker(script_path: pathlib.Path) -> dict[str, Any] | None:
 
 def _config_for_reconcile(
     home: pathlib.Path, script_dest: pathlib.Path, profile_id: str
-) -> CashewConfig:
-    """Preserve a valid embedded config snapshot when reconciling an existing script."""
+) -> CashewConfig | None:
+    """Return None on identity mismatch so the scheduler state stays intact."""
     marker = _read_script_marker(script_dest)
     if (
         isinstance(marker, dict)
         and marker.get("profile_id") == profile_id
         and isinstance(marker.get("config"), dict)
     ):
+        try:
+            if marker.get("config_id") != config_identity(marker["config"]):
+                return None
+        except (TypeError, ValueError):
+            return None
         try:
             return _validate_effective_config_snapshot(home, marker["config"])
         except Exception:
@@ -225,6 +230,14 @@ def reconcile_existing_sleep_cron(
             }
 
         config = _config_for_reconcile(home, script_dest, profile_id)
+        if config is None:
+            return {
+                "status": "failed",
+                "reason": "snapshot_identity_mismatch",
+                "job_id": None,
+                "script_updated": False,
+                "jobs_removed": 0,
+            }
         marker = installation_marker(home, impl, config)
         template = (impl / "sleep_cron_script.py").read_text(encoding="utf-8")
         rendered = render_script(template, marker)

@@ -1119,23 +1119,23 @@ def _reconcile_and_guard_legacy_cron_snapshot(
             and "is_memory_provider_active"
             not in script_dest.read_text(encoding="utf-8")
         )
-    except OSError:
+    except (OSError, UnicodeError):
         is_legacy_script = False
 
-    if not is_legacy_script:
-        return config
+    if is_legacy_script:
+        try:
+            from .cron_reconcile import reconcile_existing_sleep_cron
 
-    try:
-        from .cron_reconcile import reconcile_existing_sleep_cron
+            reconcile_existing_sleep_cron(
+                home, implementation=pathlib.Path(__file__).parent.resolve()
+            )
+        except Exception:
+            logger.debug(
+                "Cashew legacy cron script self-reconciliation skipped", exc_info=True
+            )
 
-        reconcile_existing_sleep_cron(
-            home, implementation=pathlib.Path(__file__).parent.resolve()
-        )
-    except Exception:
-        logger.debug(
-            "Cashew legacy cron script self-reconciliation skipped", exc_info=True
-        )
-
+    # The file may have been replaced after this invocation began. Its contents
+    # determine whether to refresh it, never whether this process may run.
     if not is_memory_provider_active(home):
         return dataclasses.replace(config, sleep_cycles=False)
     return config

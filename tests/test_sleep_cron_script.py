@@ -1118,8 +1118,10 @@ def test_activation_check_refuses_last_known_good_fallback_on_corrupt_config(
     assert is_memory_provider_active(home) is False
 
 
+@pytest.mark.parametrize("disk_state", ["legacy", "replaced", "missing"])
 def test_legacy_pre_upgrade_script_skips_writes_and_reconciles_when_inactive(
     tmp_path: Path,
+    disk_state: str,
 ) -> None:
     """An already-installed pre-upgrade script skips writes and upgrades itself."""
     from plugins.memory.cashew.cron_reconcile import (
@@ -1138,7 +1140,12 @@ def test_legacy_pre_upgrade_script_skips_writes_and_reconciles_when_inactive(
     impl = flat_root / "plugins" / "memory" / "cashew"
     impl.mkdir(parents=True)
     source_pkg = Path(__file__).parents[1] / "plugins" / "memory" / "cashew"
-    for filename in ("config.py", "cron_reconcile.py", "sleep_cron_script.py", "log_filter.py"):
+    for filename in (
+        "config.py",
+        "cron_reconcile.py",
+        "sleep_cron_script.py",
+        "log_filter.py",
+    ):
         (impl / filename).write_text(
             (source_pkg / filename).read_text(encoding="utf-8"), encoding="utf-8"
         )
@@ -1220,8 +1227,16 @@ def test_legacy_pre_upgrade_script_skips_writes_and_reconciles_when_inactive(
         encoding="utf-8",
     )
 
+    # Keep the old invocation separate from the path a concurrent upgrade replaces.
+    invocation = tmp_path / "inflight.py"
+    invocation.write_bytes(script.read_bytes())
+    if disk_state == "replaced":
+        script.write_text(render_script(upgraded_template, marker), encoding="utf-8")
+    elif disk_state == "missing":
+        script.unlink()
+
     completed = subprocess.run(
-        [sys.executable, str(script)],
+        [sys.executable, str(invocation)],
         cwd=tmp_path,
         env={
             **os.environ,
@@ -1236,4 +1251,5 @@ def test_legacy_pre_upgrade_script_skips_writes_and_reconciles_when_inactive(
     assert completed.returncode == 0, completed.stderr
     assert json.loads(completed.stdout) == {}
     assert not events_log.exists()
-    assert "is_memory_provider_active" in script.read_text(encoding="utf-8")
+    if disk_state != "missing":
+        assert "is_memory_provider_active" in script.read_text(encoding="utf-8")

@@ -1169,7 +1169,32 @@ def generate_default_config(hermes_home: str | os.PathLike[str]) -> pathlib.Path
     path = resolve_config_path(hermes_home)
     if path.exists():
         return path
-    return save_config(dict(DEFAULTS), hermes_home)
+    with _exclusive_config_lock(path):
+        # Setup may have created the file while bootstrap waited for the lock.
+        if path.exists():
+            return path
+        return _save_config_locked(dict(DEFAULTS), pathlib.Path(hermes_home), path)
+
+
+def _save_config_locked(
+    values: dict[str, Any], home: pathlib.Path, path: pathlib.Path
+) -> pathlib.Path:
+    known = set(DEFAULTS)
+    existing = {
+        key: value
+        for key, value in _read_existing_config(path).items()
+        if key not in REMOVED_LEGACY_CONFIG_KEYS
+    }
+    merged: dict[str, Any] = {**DEFAULTS, **existing}
+    for key, value in values.items():
+        if key in known:
+            merged[key] = value
+    validated = _validate_config_values({key: merged[key] for key in DEFAULTS}, home)
+    merged.update(validated)
+    contents = json.dumps(merged, indent=2, sort_keys=True) + "\n"
+    _atomic_write_config(path, contents)
+    logger.debug("wrote cashew config to %s", path)
+    return path
 
 
 def save_config(
@@ -1189,22 +1214,5 @@ def save_config(
     """
     home = pathlib.Path(hermes_home)
     path = resolve_config_path(home)
-    known = set(DEFAULTS)
     with _exclusive_config_lock(path):
-        existing = {
-            key: value
-            for key, value in _read_existing_config(path).items()
-            if key not in REMOVED_LEGACY_CONFIG_KEYS
-        }
-        merged: dict[str, Any] = {**DEFAULTS, **existing}
-        for key, value in values.items():
-            if key in known:
-                merged[key] = value
-        validated = _validate_config_values(
-            {key: merged[key] for key in DEFAULTS}, home
-        )
-        merged.update(validated)
-        contents = json.dumps(merged, indent=2, sort_keys=True) + "\n"
-        _atomic_write_config(path, contents)
-    logger.debug("wrote cashew config to %s", path)
-    return path
+        return _save_config_locked(values, home, path)

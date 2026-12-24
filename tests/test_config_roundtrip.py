@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import errno
 import json
@@ -24,6 +25,7 @@ from plugins.memory.cashew.config import (
     CashewConfig,
     _env_var_name,
     effective_config_snapshot,
+    generate_default_config,
     get_ai_domain,
     get_config_schema,
     get_user_domain,
@@ -42,6 +44,48 @@ def _save_config_in_process(
 ) -> None:
     barrier.wait(timeout=5)
     save_config(values, hermes_home)
+
+
+def test_generate_default_config_preserves_setup_save_during_first_create(
+    tmp_path, monkeypatch
+):
+    path = resolve_config_path(tmp_path)
+    original_lock = config_module._exclusive_config_lock
+    setup_started = False
+    setup_contents = None
+
+    @contextlib.contextmanager
+    def setup_wins_first_create(config_path):
+        nonlocal setup_started, setup_contents
+        if not setup_started:
+            setup_started = True
+            save_config({"recall_k": 17}, tmp_path)
+            setup_contents = path.read_bytes()
+        with original_lock(config_path):
+            yield
+
+    monkeypatch.setattr(
+        config_module, "_exclusive_config_lock", setup_wins_first_create
+    )
+
+    assert generate_default_config(tmp_path) == path
+    assert load_config(tmp_path).recall_k == 17
+    assert path.read_bytes() == setup_contents
+
+
+def test_generate_default_config_creates_defaults_and_preserves_existing_file(
+    tmp_path,
+):
+    path = resolve_config_path(tmp_path)
+
+    assert generate_default_config(tmp_path) == path
+    assert json.loads(path.read_text()) == DEFAULTS
+
+    save_config({"recall_k": 17}, tmp_path)
+    existing_contents = path.read_bytes()
+
+    assert generate_default_config(tmp_path) == path
+    assert path.read_bytes() == existing_contents
 
 
 def test_defaults_contains_exactly_the_runtime_backed_keys():

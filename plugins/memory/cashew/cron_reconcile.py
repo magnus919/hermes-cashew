@@ -6,16 +6,24 @@ state explicit and serializes changes that target the same Hermes profile.
 
 from __future__ import annotations
 
+import argparse
+import ast
 import contextlib
 import hashlib
 import json
 import os
 import pathlib
+import sys
 import tempfile
 from collections.abc import Iterator
 from typing import Any
 
-from .config import CashewConfig, effective_config_snapshot
+from .config import (
+    CashewConfig,
+    _validate_effective_config_snapshot,
+    effective_config_snapshot,
+    load_config,
+)
 
 CRON_JOB_NAME = "cashew-sleep-cycle"
 CRON_SCRIPT_NAME = "cashew-sleep-cycle.py"
@@ -128,3 +136,159 @@ def owns_job(job: dict[str, Any], profile_id: str) -> bool:
         and job.get("no_agent") is True
         and repeats_forever
     )
+
+
+def _read_script_marker(script_path: pathlib.Path) -> dict[str, Any] | None:
+    """Safely extract ``_INSTALLATION_MARKER`` from an existing script without executing it."""
+    try:
+        tree = ast.parse(script_path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return None
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        if not any(
+            isinstance(target, ast.Name) and target.id == "_INSTALLATION_MARKER"
+            for target in node.targets
+        ):
+            continue
+        try:
+            value = ast.literal_eval(node.value)
+        except (TypeError, ValueError):
+            return None
+        return value if isinstance(value, dict) else None
+    return None
+
+
+def _config_for_reconcile(
+    home: pathlib.Path, script_dest: pathlib.Path, profile_id: str
+) -> CashewConfig | None:
+    """Return None on identity mismatch so the scheduler state stays intact."""
+    marker = _read_script_marker(script_dest)
+    if (
+        isinstance(marker, dict)
+        and marker.get("profile_id") == profile_id
+        and isinstance(marker.get("config"), dict)
+    ):
+        try:
+            if marker.get("config_id") != config_identity(marker["config"]):
+                return None
+        except (TypeError, ValueError):
+            return None
+        try:
+            return _validate_effective_config_snapshot(home, marker["config"])
+        except Exception:
+            pass
+    return load_config(home)
+
+
+def reconcile_existing_sleep_cron(
+    hermes_home: str | os.PathLike[str],
+    *,
+    implementation: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Reconcile an existing profile-owned sleep job and generated script in place.
+
+    Supports upgrading profiles even when Cashew is currently inactive in Hermes
+    (``hermes memory off``, switched provider, or disabled plugin) without
+    requiring the user to re-enable Cashew. Never creates a new job if none is
+    owned by this profile, never modifies unrelated jobs, and never touches
+    other Hermes profiles.
+    """
+    try:
+        from cron.jobs import list_jobs, remove_job, use_cron_store
+    except ImportError:
+        return {
+            "status": "unavailable",
+            "reason": "cron_module_unavailable",
+            "job_id": None,
+            "script_updated": False,
+            "jobs_removed": 0,
+        }
+
+    home = pathlib.Path(hermes_home)
+    impl = (
+        pathlib.Path(implementation).resolve()
+        if implementation is not None
+        else pathlib.Path(__file__).parent.resolve()
+    )
+    profile_id = profile_identity(home)
+    script_dest = home / "scripts" / CRON_SCRIPT_NAME
+
+    with profile_cron_lock(home), use_cron_store(home):
+        existing = [
+            job for job in list_jobs(include_disabled=True) if isinstance(job, dict)
+        ]
+        owned = [job for job in existing if owns_job(job, profile_id)]
+        if not owned:
+            return {
+                "status": "noop",
+                "reason": "no_owned_job",
+                "job_id": None,
+                "script_updated": False,
+                "jobs_removed": 0,
+            }
+
+        config = _config_for_reconcile(home, script_dest, profile_id)
+        if config is None:
+            return {
+                "status": "failed",
+                "reason": "snapshot_identity_mismatch",
+                "job_id": None,
+                "script_updated": False,
+                "jobs_removed": 0,
+            }
+        marker = installation_marker(home, impl, config)
+        template = (impl / "sleep_cron_script.py").read_text(encoding="utf-8")
+        rendered = render_script(template, marker)
+        script_updated = stage_script(script_dest, rendered)
+
+        primary_id = owned[0].get("id")
+        jobs_removed = 0
+        for duplicate in owned[1:]:
+            duplicate_id = duplicate.get("id")
+            if isinstance(duplicate_id, str):
+                remove_job(duplicate_id)
+                jobs_removed += 1
+
+    return {
+        "status": "reconciled",
+        "job_id": primary_id if isinstance(primary_id, str) else None,
+        "script_updated": script_updated,
+        "jobs_removed": jobs_removed,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint to reconcile an existing profile-owned sleep cron job."""
+    parser = argparse.ArgumentParser(
+        description=(
+            "Reconcile an existing Cashew-owned sleep cron job and generated script "
+            "for one Hermes profile, including profiles where Cashew is inactive."
+        )
+    )
+    parser.add_argument(
+        "--hermes-home",
+        type=pathlib.Path,
+        default=None,
+        help="Target Hermes profile directory (defaults to $HERMES_HOME).",
+    )
+    args = parser.parse_args(argv)
+    home = args.hermes_home or (
+        pathlib.Path(os.environ["HERMES_HOME"])
+        if os.environ.get("HERMES_HOME")
+        else None
+    )
+    if home is None:
+        print(
+            "HERMES_HOME is not set; pass --hermes-home PATH or set HERMES_HOME.",
+            file=sys.stderr,
+        )
+        return 2
+    result = reconcile_existing_sleep_cron(home)
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0 if result["status"] in {"reconciled", "noop"} else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

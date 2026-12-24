@@ -14,13 +14,17 @@ import pathlib
 import sqlite3
 from typing import Any, Iterator, cast
 
-from ._vendor.core.sleep import run_sleep_cycle as _upstream_run_sleep_cycle
 from .admission import OperationAdmissionError, current_admission
 from .locking import (
     MaintenanceLockAcquisitionError,
     guard_sqlite_journal,
     try_maintenance_lock,
 )
+
+# Lazily bound on first run_sleep_cycle() call so importing sleep_adapter does
+# not trigger upstream core.config's CWD config.yaml scan before cron checks
+# whether Cashew is active. Retained as a module attribute for test patching.
+_upstream_run_sleep_cycle: Any = None
 
 logger = logging.getLogger(__name__)
 
@@ -104,9 +108,16 @@ def run_sleep_cycle(
             effective_embedding_model = (
                 embedding_model if embedding_client is not None else None
             )
+            upstream_fn = _upstream_run_sleep_cycle
+            if upstream_fn is None:
+                from ._vendor.core.sleep import (
+                    run_sleep_cycle as default_upstream_sleep,
+                )
+
+                upstream_fn = default_upstream_sleep
             return cast(
                 dict[str, Any],
-                _upstream_run_sleep_cycle(
+                upstream_fn(
                     db_path=db_path,
                     limit=limit,
                     model_fn=model_fn,

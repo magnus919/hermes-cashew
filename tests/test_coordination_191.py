@@ -795,6 +795,7 @@ def test_cron_revalidates_identity_after_graph_cache_admission(
     )
     config_module = types.SimpleNamespace(
         load_effective_config_snapshot=lambda _home, _snapshot: Config(),
+        is_memory_provider_active=lambda _home: True,
         resolve_db_path=lambda _home, value: value,
         resolve_model_fn=lambda **_kwargs: None,
     )

@@ -27,6 +27,8 @@ import threading
 from collections.abc import Iterator
 from typing import Any, Callable, cast
 
+import yaml
+
 logger = logging.getLogger(__name__)
 
 _AUXILIARY_PROMPT_LIMIT = 32_000
@@ -625,6 +627,173 @@ def _raw_role_mapping(role: str) -> bool:
     return True
 
 
+def _is_plugin_disabled(plugins: Any, spellings: frozenset[str]) -> bool:
+    """Return True when ``plugins`` disables ``spellings`` or is malformed."""
+    if not isinstance(plugins, dict):
+        return True
+    disabled = plugins.get("disabled")
+    if disabled is not None:
+        if not isinstance(disabled, list) or any(
+            not isinstance(item, str) for item in disabled
+        ):
+            return True
+        if spellings & {item.strip() for item in disabled if item.strip()}:
+            return True
+    entries = plugins.get("entries")
+    if entries is None:
+        return False
+    if not isinstance(entries, dict):
+        return True
+    for name in spellings:
+        entry = entries.get(name)
+        if entry is None:
+            continue
+        if not isinstance(entry, dict) or entry.get("enabled") is False:
+            return True
+    return False
+
+
+def _is_provider_config_active(
+    raw: Any,
+    provider_name: str = "cashew",
+    plugin_spellings: frozenset[str] | None = None,
+) -> bool:
+    """Return True only when host config selects and activates ``provider_name``.
+
+    Fails closed on missing, empty, or malformed host config sections so
+    scheduled maintenance never writes while the provider is off, replaced by
+    another provider, or explicitly disabled as a plugin.
+    """
+    if not isinstance(raw, dict):
+        return False
+    memory = raw.get("memory")
+    if not isinstance(memory, dict):
+        return False
+    selected = memory.get("provider")
+    if not isinstance(selected, str) or selected.strip() != provider_name:
+        return False
+
+    spellings = plugin_spellings or frozenset(
+        {provider_name, f"plugins/{provider_name}"}
+    )
+    plugins = raw.get("plugins")
+    if plugins is not None and _is_plugin_disabled(plugins, spellings):
+        return False
+    return True
+
+
+def _validate_host_config_file(config_path: pathlib.Path) -> bool:
+    """Fail closed if an existing host config.yaml cannot be read or parsed.
+
+    Pinned Hermes ``load_config_readonly()`` can retain a stale last-known-good
+    snapshot in-process when ``config.yaml`` becomes unparseable, and its
+    ``(mtime_ns, size)`` cache can serve a cached entry if permissions change
+    without altering mtime or size. Validating the current file directly
+    ensures maintenance never proceeds when current configuration cannot be
+    reliably validated, without creating ``.corrupt.*.bak`` side effects.
+    """
+    if not os.path.lexists(config_path):
+        return True
+    try:
+        with open(config_path, encoding="utf-8") as handle:
+            parsed = yaml.safe_load(handle)
+    except Exception:
+        return False
+    return parsed is None or isinstance(parsed, dict)
+
+
+def is_memory_provider_active(
+    hermes_home: str | os.PathLike[str],
+    provider_name: str = "cashew",
+) -> bool:
+    """Check Hermes profile config through the host seam for active selection.
+
+    Returns True only when the target Hermes profile selects ``provider_name``
+    as its effective ``memory.provider`` and does not park or disable the
+    plugin. Fails closed when the host profile scope or config reader is
+    unavailable, raises, cannot validate the current ``config.yaml``, or
+    reports an active config parse failure (last-known-good fallback).
+    """
+    try:
+        from hermes_constants import (
+            reset_hermes_home_override,
+            set_hermes_home_override,
+        )
+    except Exception:
+        logger.debug(
+            "Cashew provider activation check could not scope the Hermes profile "
+            "(reason=profile_scope_unavailable)"
+        )
+        return False
+
+    home_path = pathlib.Path(hermes_home)
+    token = set_hermes_home_override(home_path)
+    try:
+        try:
+            import hermes_cli.config as host_config
+
+            config_path_fn = getattr(host_config, "get_config_path", None)
+            config_path = (
+                pathlib.Path(config_path_fn())
+                if callable(config_path_fn)
+                else home_path / "config.yaml"
+            )
+            if not _validate_host_config_file(config_path):
+                logger.debug(
+                    "Cashew provider activation check failed on current config.yaml "
+                    "(reason=profile_config_invalid)"
+                )
+                return False
+
+            reader = getattr(host_config, "load_config_readonly", None) or getattr(
+                host_config, "read_raw_config_readonly", None
+            )
+            if not callable(reader):
+                logger.debug(
+                    "Cashew provider activation check found no readonly host config reader "
+                    "(reason=profile_config_unavailable)"
+                )
+                return False
+            raw = reader()
+            parse_failure_probe = getattr(
+                host_config, "get_active_config_parse_failure", None
+            )
+            if callable(parse_failure_probe) and parse_failure_probe():
+                logger.debug(
+                    "Cashew provider activation check refused last-known-good config "
+                    "(reason=profile_config_parse_failure)"
+                )
+                return False
+        except Exception:
+            logger.debug(
+                "Cashew provider activation check could not read the active Hermes profile "
+                "(reason=profile_config_unavailable)"
+            )
+            return False
+
+        if not _is_provider_config_active(raw, provider_name=provider_name):
+            return False
+
+        try:
+            import plugins.memory as host_memory_plugins
+
+            parked_notice = getattr(host_memory_plugins, "parked_provider_notice", None)
+            if callable(parked_notice) and parked_notice(provider_name):
+                return False
+        except ImportError:
+            pass
+        except Exception:
+            logger.debug(
+                "Cashew provider activation check failed on host plugin activation seam "
+                "(reason=plugin_activation_unavailable)"
+            )
+            return False
+
+        return True
+    finally:
+        reset_hermes_home_override(token)
+
+
 def _trim_auxiliary_prompt(prompt: str) -> str:
     """Keep instructions and recent context within the fixed provider budget."""
     if len(prompt) <= _AUXILIARY_PROMPT_LIMIT:
@@ -920,6 +1089,58 @@ def effective_config_snapshot(config: CashewConfig) -> dict[str, Any]:
     return dataclasses.asdict(config)
 
 
+def _validate_effective_config_snapshot(
+    home: pathlib.Path, snapshot: Any
+) -> CashewConfig:
+    """Validate a complete effective-config snapshot without cron side effects."""
+    if not isinstance(snapshot, dict) or set(snapshot) != set(DEFAULTS):
+        raise ValueError("Cashew cron configuration snapshot is malformed")
+    values = {key: snapshot[key] for key in DEFAULTS}
+    return CashewConfig(**_validate_config_values(values, home))
+
+
+def _reconcile_and_guard_legacy_cron_snapshot(
+    home: pathlib.Path, config: CashewConfig
+) -> CashewConfig:
+    """Protect upgraded profiles whose on-disk cron script predates the active check.
+
+    When a user upgrades Cashew while the provider is inactive in Hermes,
+    ``initialize()`` is not called and the previously generated script in
+    ``$HERMES_HOME/scripts/cashew-sleep-cycle.py`` may lack the host activation
+    check. On its next tick (which imports this upgraded module under
+    ``_hermes_cashew_cron_impl``), reconcile the existing owned job/script in
+    place and fail closed before the legacy script starts an embedding worker
+    or writes to the graph.
+    """
+    script_dest = home / "scripts" / "cashew-sleep-cycle.py"
+    try:
+        is_legacy_script = (
+            script_dest.is_file()
+            and "is_memory_provider_active"
+            not in script_dest.read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeError):
+        is_legacy_script = False
+
+    if is_legacy_script:
+        try:
+            from .cron_reconcile import reconcile_existing_sleep_cron
+
+            reconcile_existing_sleep_cron(
+                home, implementation=pathlib.Path(__file__).parent.resolve()
+            )
+        except Exception:
+            logger.debug(
+                "Cashew legacy cron script self-reconciliation skipped", exc_info=True
+            )
+
+    # The file may have been replaced after this invocation began. Its contents
+    # determine whether to refresh it, never whether this process may run.
+    if not is_memory_provider_active(home):
+        return dataclasses.replace(config, sleep_cycles=False)
+    return config
+
+
 def load_effective_config_snapshot(
     hermes_home: str | os.PathLike[str], snapshot: Any
 ) -> CashewConfig:
@@ -929,10 +1150,11 @@ def load_effective_config_snapshot(
     mapping would make an old or hand-edited generated cron script silently
     acquire defaults that its registering provider did not use.
     """
-    if not isinstance(snapshot, dict) or set(snapshot) != set(DEFAULTS):
-        raise ValueError("Cashew cron configuration snapshot is malformed")
-    values = {key: snapshot[key] for key in DEFAULTS}
-    return CashewConfig(**_validate_config_values(values, pathlib.Path(hermes_home)))
+    home = pathlib.Path(hermes_home)
+    config = _validate_effective_config_snapshot(home, snapshot)
+    if __package__ == "_hermes_cashew_cron_impl":
+        return _reconcile_and_guard_legacy_cron_snapshot(home, config)
+    return config
 
 
 def generate_default_config(hermes_home: str | os.PathLike[str]) -> pathlib.Path:

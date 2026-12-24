@@ -482,6 +482,8 @@ def _exercise_real_host(mode: str, hermes_source: Path, plugin_source: Path) -> 
         child_python.write_text(
             f"#!{sys.executable}\n"
             "import runpy, sys\n"
+            f"sys.path.insert(0, {str(hermes_source)!r})\n"
+            f"sys.path.insert(0, {str(import_root)!r})\n"
             f"sys.path.insert(0, {str(stubs.parent)!r})\n"
             "sys.executable = __file__\n"
             "script = sys.argv.pop(1)\n"
@@ -511,6 +513,7 @@ def _exercise_real_host(mode: str, hermes_source: Path, plugin_source: Path) -> 
 
         assert provider._retriever is not None
         assert provider._db_path is not None
+        db_path = provider._db_path
         assert provider._embedding_supervisor is not None
         supervisor = provider._embedding_supervisor
         supervisor.active_timeout = 0.1
@@ -588,7 +591,26 @@ def _exercise_real_host(mode: str, hermes_source: Path, plugin_source: Path) -> 
         )
         manager.on_session_end([])
 
-        from cron.jobs import list_jobs
+        from cron.jobs import create_job, list_jobs, use_cron_store
+        from cron.scheduler import run_job
+
+        def _run_via_no_agent_scheduler(job: dict[str, Any]) -> str:
+            """Execute the job through Hermes' real no_agent cron scheduler path."""
+            previous_executable = sys.executable
+            previous_pythonpath = os.environ.get("PYTHONPATH")
+            sys.executable = str(child_python)
+            os.environ["PYTHONPATH"] = cron_env["PYTHONPATH"]
+            try:
+                ok, _doc, final_response, error = run_job(job)
+            finally:
+                sys.executable = previous_executable
+                if previous_pythonpath is None:
+                    os.environ.pop("PYTHONPATH", None)
+                else:
+                    os.environ["PYTHONPATH"] = previous_pythonpath
+            assert ok is True, f"Hermes no_agent scheduler failed: {error!r} / {_doc!r}"
+            assert error is None, error
+            return final_response
 
         jobs = [job for job in list_jobs() if job.get("name") == "cashew-sleep-cycle"]
         assert len(jobs) == 1, jobs
@@ -616,22 +638,10 @@ def _exercise_real_host(mode: str, hermes_source: Path, plugin_source: Path) -> 
                 ).fetchone()
                 is None
             ), "cron target was embedded before cron execution"
-        result = subprocess.run(
-            [str(child_python), str(script_path)],
-            cwd=temp_root,
-            env=cron_env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if result.returncode:
-            raise AssertionError(
-                "real cron script failed; issue #186 must be incorporated before "
-                f"#199 can pass this boundary:\n{result.stdout}\n{result.stderr}"
-            )
-        if result.stdout.strip() == "{}":
-            raise AssertionError(f"cron script skipped its cycle: {result.stderr}")
-        cron_payload = _parse_cron_result(result.stdout)
+        active_output = _run_via_no_agent_scheduler(jobs[0])
+        if active_output.strip() == "{}":
+            raise AssertionError(f"cron script skipped its cycle: {active_output!r}")
+        cron_payload = _parse_cron_result(active_output)
         assert cron_payload.get("orphans_embedded", 0) >= 1, cron_payload
         assert cron_payload["status"] in {"completed", "partial"}, cron_payload
         assert cron_payload["dream_generation"] == "skipped", cron_payload
@@ -650,6 +660,173 @@ def _exercise_real_host(mode: str, hermes_source: Path, plugin_source: Path) -> 
             len([job for job in list_jobs() if job.get("name") == "cashew-sleep-cycle"])
             == 1
         )
+
+        # Issue #276: verify real no_agent scheduler path, upgrade reconciliation
+        # on inactive profiles, real host config LKG fail-closed behavior, and
+        # re-enabling Cashew while preserving unrelated jobs and other profiles.
+        unrelated = create_job(
+            prompt="unrelated maintenance check",
+            schedule="every 24h",
+            name="unrelated-user-job",
+            no_agent=False,
+        )
+        other_home = temp_root / "other-profile"
+        other_home.mkdir(parents=True, exist_ok=True)
+        with use_cron_store(other_home):
+            create_job(
+                prompt="other profile job",
+                schedule="every 24h",
+                name="other-profile-job",
+                no_agent=False,
+            )
+
+        with sqlite3.connect(str(db_path)) as connection:
+            connection.execute(
+                "INSERT INTO thought_nodes (id, content, node_type, domain, timestamp) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    "integration-node-inactive",
+                    "should not be embedded while Cashew is inactive",
+                    "fact",
+                    "integration",
+                    "2026-09-12T00:01:00",
+                ),
+            )
+            connection.commit()
+
+        # Simulate a pre-upgrade generated script (lacking the activation check)
+        # while Cashew is inactive, and verify BOTH the supported explicit
+        # reconciliation path and automatic self-reconciliation on cron tick.
+        upgraded_script = script_path.read_text(encoding="utf-8")
+        assert "is_memory_provider_active" in upgraded_script
+        legacy_script = upgraded_script.replace(
+            "        if not config_module.is_memory_provider_active(hermes_home):\n"
+            "            print(json.dumps({}))\n"
+            "            return\n",
+            "",
+        ).replace(
+            "                if not config_module.is_memory_provider_active(hermes_home):\n"
+            '                    raise _CronAdmissionError("Cashew memory provider is inactive")\n',
+            "",
+        )
+        assert "is_memory_provider_active" not in legacy_script
+
+        (home / "config.yaml").write_text("memory:\n  provider: ''\n", encoding="utf-8")
+        script_path.write_text(legacy_script, encoding="utf-8")
+        cron_reconcile_module = importlib.import_module(
+            f"{provider_module.__name__}.cron_reconcile"
+        )
+        reconcile_result = cron_reconcile_module.reconcile_existing_sleep_cron(
+            home, implementation=provider_origin.parent
+        )
+        assert reconcile_result["status"] == "reconciled", reconcile_result
+        assert reconcile_result["job_id"] == jobs[0]["id"], reconcile_result
+        assert reconcile_result["script_updated"] is True, reconcile_result
+        assert "is_memory_provider_active" in script_path.read_text(encoding="utf-8")
+        assert json.loads(_run_via_no_agent_scheduler(jobs[0])) == {}
+
+        # Even if a pre-upgrade script ticks before manual reconciliation on an
+        # inactive profile, it must skip writes AND refresh the script in place.
+        script_path.write_text(legacy_script, encoding="utf-8")
+        assert json.loads(_run_via_no_agent_scheduler(jobs[0])) == {}
+        assert "is_memory_provider_active" in script_path.read_text(encoding="utf-8")
+        with sqlite3.connect(str(db_path)) as connection:
+            assert (
+                connection.execute(
+                    "SELECT 1 FROM embeddings WHERE node_id = ?",
+                    ("integration-node-inactive",),
+                ).fetchone()
+                is None
+            )
+
+        for inactive_yaml in (
+            "memory:\n  provider: ''\n",
+            "memory:\n  provider: hindsight\n",
+            "memory:\n  provider: cashew\nplugins:\n  disabled:\n    - cashew\n",
+        ):
+            (home / "config.yaml").write_text(inactive_yaml, encoding="utf-8")
+            inactive_output = _run_via_no_agent_scheduler(jobs[0])
+            assert json.loads(inactive_output) == {}, inactive_output
+            with sqlite3.connect(str(db_path)) as connection:
+                assert (
+                    connection.execute(
+                        "SELECT 1 FROM embeddings WHERE node_id = ?",
+                        ("integration-node-inactive",),
+                    ).fetchone()
+                    is None
+                )
+
+        # Real host config reader last-known-good (LKG) fail-closed contract:
+        # prime hermes_cli.config.load_config_readonly() with valid Cashew
+        # config, then corrupt config.yaml. Pinned Hermes returns stale LKG
+        # ("cashew") on parse failure, but Cashew's activation check and the
+        # scheduled job must fail closed and skip graph writes.
+        import hermes_cli.config as real_host_config
+
+        config_module = importlib.import_module(f"{provider_module.__name__}.config")
+        _write_profile(home)
+        primed_cfg = real_host_config.load_config_readonly()
+        assert primed_cfg.get("memory", {}).get("provider") == "cashew", primed_cfg
+        assert config_module.is_memory_provider_active(home) is True
+
+        for corrupt_yaml in ("memory: [unclosed\n", "- not-a-mapping\n"):
+            (home / "config.yaml").write_text(corrupt_yaml, encoding="utf-8")
+            lkg_cfg = real_host_config.load_config_readonly()
+            assert lkg_cfg.get("memory", {}).get("provider") == "cashew", (
+                "expected pinned Hermes load_config_readonly() to serve LKG on corrupt YAML"
+            )
+            assert config_module.is_memory_provider_active(home) is False
+            corrupt_output = _run_via_no_agent_scheduler(jobs[0])
+            assert json.loads(corrupt_output) == {}, repr(corrupt_output)
+            with sqlite3.connect(str(db_path)) as connection:
+                assert (
+                    connection.execute(
+                        "SELECT 1 FROM embeddings WHERE node_id = ?",
+                        ("integration-node-inactive",),
+                    ).fetchone()
+                    is None
+                )
+
+        # Re-enable Cashew and re-initialize; the owned schedule stays coherent
+        # (no duplicate) and the cron script resumes embedding eligible rows.
+        _write_profile(home)
+        re_enabled_provider = load_memory_provider("cashew", register_skills=False)
+        assert re_enabled_provider is not None
+        re_enabled_manager = MemoryManager(external_prefetch_timeout=2.0)
+        re_enabled_manager.add_provider(re_enabled_provider)
+        re_enabled_manager.initialize_all(
+            "integration-session-reenabled",
+            hermes_home=str(home),
+            platform="integration",
+            agent_context="primary",
+        )
+        try:
+            cashew_jobs = [
+                job
+                for job in list_jobs(include_disabled=True)
+                if job.get("name") == "cashew-sleep-cycle"
+            ]
+            assert len(cashew_jobs) == 1, cashew_jobs
+            assert cashew_jobs[0]["id"] == jobs[0]["id"]
+            assert any(
+                job.get("id") == unrelated["id"]
+                for job in list_jobs(include_disabled=True)
+            )
+            with use_cron_store(other_home):
+                assert [
+                    job.get("name") for job in list_jobs(include_disabled=True)
+                ] == ["other-profile-job"]
+
+            resumed_output = _run_via_no_agent_scheduler(cashew_jobs[0])
+            resumed_payload = _parse_cron_result(resumed_output)
+            assert resumed_payload.get("orphans_embedded", 0) >= 1, resumed_payload
+            with sqlite3.connect(str(db_path)) as connection:
+                assert connection.execute(
+                    "SELECT LENGTH(vector) FROM embeddings WHERE node_id = ?",
+                    ("integration-node-inactive",),
+                ).fetchone() == (384 * 4,)
+        finally:
+            re_enabled_manager.shutdown_all()
 
 
 def _run_child(

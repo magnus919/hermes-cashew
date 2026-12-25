@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import contextvars
 import dataclasses
 import errno
 import json
@@ -794,6 +795,37 @@ def is_memory_provider_active(
         reset_hermes_home_override(token)
 
 
+def spawn_context_thread(
+    target: Callable[[], None],
+    *,
+    name: str,
+    daemon: bool = True,
+) -> threading.Thread:
+    """Create an unstarted thread that preserves the caller's ``contextvars``.
+
+    Delegates to Hermes' ``agent.memory_provider.spawn_context_thread`` when
+    available so background workers follow the host threading contract; falls
+    back to ``contextvars.copy_context()`` on standalone or older hosts.
+    """
+    try:
+        from agent.memory_provider import (
+            spawn_context_thread as host_spawn_context_thread,
+        )
+    except ImportError:
+        host_spawn_context_thread = None
+    if callable(host_spawn_context_thread):
+        return cast(
+            threading.Thread,
+            host_spawn_context_thread(target, name=name, daemon=daemon),
+        )
+    captured = contextvars.copy_context()
+    return threading.Thread(
+        target=lambda: captured.copy().run(target),
+        name=name,
+        daemon=daemon,
+    )
+
+
 def _trim_auxiliary_prompt(prompt: str) -> str:
     """Keep instructions and recent context within the fixed provider budget."""
     if len(prompt) <= _AUXILIARY_PROMPT_LIMIT:
@@ -929,8 +961,8 @@ class _BoundedAuxiliaryModel:
                 _finish()
 
         try:
-            worker = threading.Thread(
-                target=_run,
+            worker = spawn_context_thread(
+                _run,
                 name="cashew-auxiliary-call",
                 daemon=True,
             )

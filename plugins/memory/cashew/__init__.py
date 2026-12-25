@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import copy
 import dataclasses
 import json
@@ -70,6 +71,7 @@ from .config import (
     resolve_config_path,
     resolve_db_path,
     resolve_model_fn,
+    spawn_context_thread,
 )
 from .config import (
     get_config_schema as _config_get_config_schema,
@@ -167,6 +169,14 @@ class _PrefetchResult:
 
 
 @dataclasses.dataclass(frozen=True)
+class _QueuedSyncTurn:
+    """One queued sync turn bound to the caller's ``contextvars`` snapshot."""
+
+    turn: tuple[str, str, str]
+    context: contextvars.Context
+
+
+@dataclasses.dataclass(frozen=True)
 class _PrefetchRequest:
     """One latest-request slot entry for the bounded prefetch worker."""
 
@@ -175,6 +185,7 @@ class _PrefetchRequest:
     db_path: str
     top_k: int
     use_llm: bool
+    context: contextvars.Context | None = None
 
 
 class _InitializationCancelledError(RuntimeError):
@@ -1142,8 +1153,8 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
         The shutdown sentinel and bounded join provide the normal drain path;
         daemon=True prevents a wedged dependency from blocking interpreter exit.
         """
-        self._sync_worker = threading.Thread(
-            target=self._worker_loop,
+        self._sync_worker = spawn_context_thread(
+            self._worker_loop,
             name=f"cashew-sync-{self._session_id}",
             daemon=True,
         )
@@ -1333,7 +1344,10 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                 self._last_assistant = assistant_content
             q = self._sync_queue
             effective_session = str(session_id or self._session_id)
-            turn = (user_content, assistant_content, effective_session)
+            turn = _QueuedSyncTurn(
+                turn=(user_content, assistant_content, effective_session),
+                context=contextvars.copy_context(),
+            )
             try:
                 q.put_nowait(turn)
                 self._outcomes.admit()
@@ -1411,18 +1425,17 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                         items.append(extra)
                         break
                     items.append(extra)
-            for turn in items:
-                if turn is _SHUTDOWN:
+            for queued in items:
+                if queued is _SHUTDOWN:
                     q.task_done()
                     return
+                turn, turn_context = self._unpack_sync_item(queued)
                 with self._sync_state_lock:
                     ledger = self._outcomes
                     generation = self._health_generation
                     ledger.start()
                 try:
-                    with trace_operation("cashew.sync") as span:
-                        span.set_attribute("input_length", len(turn[0]))
-                        completed = self._drain_once(turn)
+                    completed = self._execute_sync_turn(turn, turn_context)
                     self._finish_worker_turn(ledger, generation, completed)
                 except _PreAdmissionRejectedError:
                     with self._sync_state_lock:
@@ -1446,6 +1459,31 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                 finally:
                     q.task_done()
                     _METRICS.set_queue_depth(q.qsize())
+
+    @staticmethod
+    def _unpack_sync_item(
+        queued: _QueuedSyncTurn | tuple[str, str, str],
+    ) -> tuple[tuple[str, str, str], contextvars.Context | None]:
+        """Accept both context-bound turns and legacy raw tuples in tests."""
+        if isinstance(queued, _QueuedSyncTurn):
+            return queued.turn, queued.context
+        return queued, None
+
+    def _execute_sync_turn(
+        self,
+        turn: tuple[str, str, str],
+        turn_context: contextvars.Context | None,
+    ) -> bool:
+        """Drain one sync turn inside the submitter's captured context."""
+
+        def _run() -> bool:
+            with trace_operation("cashew.sync") as span:
+                span.set_attribute("input_length", len(turn[0]))
+                return self._drain_once(turn)
+
+        if turn_context is not None:
+            return turn_context.copy().run(_run)
+        return _run()
 
     def _finish_worker_turn(
         self, ledger: OutcomeLedger, generation: int, completed: bool
@@ -3131,6 +3169,7 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                     and self._model_fn is not None
                     and config.prefetch_cues > 0
                 ),
+                context=contextvars.copy_context(),
             )
             if self._prefetch_pending_request is not None:
                 _METRICS.record_prefetch_coalesced()
@@ -3138,8 +3177,8 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
             self._prefetch_latest_identity = identity
             worker = self._prefetch_worker
             if worker is None or not worker.is_alive():
-                worker = threading.Thread(
-                    target=self._prefetch_worker_loop,
+                worker = spawn_context_thread(
+                    self._prefetch_worker_loop,
                     daemon=True,
                     name=f"cashew-prefetch-{self._session_id}",
                 )
@@ -3182,7 +3221,10 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                     self._prefetch_pending_request = None
                     assert request is not None
                     self._prefetch_active_identity = request.identity
-                self._run_prefetch_request(request)
+                if request.context is not None:
+                    request.context.copy().run(self._run_prefetch_request, request)
+                else:
+                    self._run_prefetch_request(request)
                 with self._prefetch_condition:
                     self._prefetch_active_identity = None
                     self._prefetch_condition.notify_all()

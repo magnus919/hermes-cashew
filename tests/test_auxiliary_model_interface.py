@@ -441,3 +441,380 @@ def test_empty_response_uses_upstream_heuristic_while_json_array_does_not(
     )
     assert empty.new_nodes == []
     assert fallback_calls == []
+
+
+class _UnscopedSecretError(RuntimeError):
+    """Test double matching Hermes' fail-closed UnscopedSecretError."""
+
+
+@pytest.fixture
+def scoped_secret_host(monkeypatch):
+    """Fake Hermes host requiring a matching profile secret scope on client resolution.
+
+    Models Hermes' single-contextvar runtime scope where ``set_hermes_home_override``
+    keeps the active secret scope only when the bound profile matches the requested
+    ``hermes_home`` and clears/rejects cross-profile credential inheritance.
+    """
+    scope_var: contextvars.ContextVar[tuple[str, dict[str, str]] | None] = (
+        contextvars.ContextVar("fake_hermes_secret_scope", default=None)
+    )
+    active_home: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+        "fake_hermes_scoped_home", default=None
+    )
+    profiles: dict[str, dict[str, Any]] = {}
+    observed_calls: list[tuple[str | None, str | None, str]] = []
+    client_factory: dict[str, Any] = {
+        "builder": lambda home, secret: _FakeClient(lambda _: _response(f"ok:{secret}"))
+    }
+
+    constants = types.ModuleType("hermes_constants")
+
+    def set_home(path):
+        target = str(path)
+        home_token = active_home.set(target)
+        current = scope_var.get()
+        # Never allow a routed call for profile A to inherit profile B's secrets.
+        if current is not None and current[0] != target:
+            scope_token = scope_var.set(None)
+        else:
+            scope_token = None
+        return (home_token, scope_token)
+
+    def reset_home(token):
+        home_token, scope_token = token
+        if scope_token is not None:
+            scope_var.reset(scope_token)
+        active_home.reset(home_token)
+
+    constants.set_hermes_home_override = set_home
+    constants.reset_hermes_home_override = reset_home
+
+    hermes_cli = types.ModuleType("hermes_cli")
+    hermes_cli.__path__ = []
+    host_config = types.ModuleType("hermes_cli.config")
+    host_config.read_raw_config_readonly = lambda: profiles.get(active_home.get(), {})
+
+    def get_secret(key: str) -> str:
+        scope = scope_var.get()
+        if scope is None:
+            raise _UnscopedSecretError(f"no secret scope bound for {key}")
+        bound_home, secrets = scope
+        if active_home.get() not in (None, bound_home):
+            raise _UnscopedSecretError(
+                f"scope home {bound_home} does not match active home {active_home.get()}"
+            )
+        if key not in secrets:
+            raise _UnscopedSecretError(f"missing secret {key}")
+        return secrets[key]
+
+    aux = types.ModuleType("agent.auxiliary_client")
+
+    def get_text_auxiliary_client(role: str):
+        secret = get_secret("SYNTHETIC_SERVICE_KEY")
+        home = active_home.get()
+        observed_calls.append((home, secret, role))
+        return client_factory["builder"](home, secret), f"model-{secret}"
+
+    aux.get_text_auxiliary_client = get_text_auxiliary_client
+
+    monkeypatch.setitem(sys.modules, "hermes_constants", constants)
+    monkeypatch.setitem(sys.modules, "hermes_cli", hermes_cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", host_config)
+    monkeypatch.setitem(sys.modules, "agent.auxiliary_client", aux)
+    return SimpleNamespace(
+        scope_var=scope_var,
+        active_home=active_home,
+        profiles=profiles,
+        observed_calls=observed_calls,
+        get_secret=get_secret,
+        client_factory=client_factory,
+    )
+
+
+def test_auxiliary_worker_preserves_caller_secret_scope_and_fails_closed_when_unscoped(
+    scoped_secret_host, tmp_path
+):
+    profile_home = tmp_path / "profile-a"
+    scoped_secret_host.profiles[str(profile_home)] = {
+        "auxiliary": {"memory": {"provider": "fake"}}
+    }
+    model_fn = resolve_model_fn(profile_home, CashewConfig(llm_aux_role="memory"))
+    assert model_fn is not None
+
+    # Unscoped call must fail closed (UnscopedSecretError -> heuristic fallback "").
+    assert model_fn("unscoped prompt") == ""
+    assert scoped_secret_host.observed_calls == []
+
+    # Scoped call propagates the synthetic credential into the worker thread.
+    token = scoped_secret_host.scope_var.set(
+        (str(profile_home), {"SYNTHETIC_SERVICE_KEY": "cred-profile-a"})
+    )
+    try:
+        assert (
+            scoped_secret_host.get_secret("SYNTHETIC_SERVICE_KEY") == "cred-profile-a"
+        )
+        assert model_fn("scoped prompt") == "ok:cred-profile-a"
+    finally:
+        scoped_secret_host.scope_var.reset(token)
+
+    assert scoped_secret_host.observed_calls == [
+        (str(profile_home), "cred-profile-a", "memory")
+    ]
+
+
+def test_spawn_context_thread_prefers_hermes_host_helper(
+    scoped_secret_host, tmp_path, monkeypatch
+):
+    profile_home = tmp_path / "profile-host-helper"
+    scoped_secret_host.profiles[str(profile_home)] = {
+        "auxiliary": {"memory": {"provider": "fake"}}
+    }
+    helper_names: list[str] = []
+
+    def host_spawn_context_thread(target, *, name, daemon=True):
+        helper_names.append(name)
+        ctx = contextvars.copy_context()
+        return threading.Thread(
+            target=lambda: ctx.copy().run(target),
+            name=name,
+            daemon=daemon,
+        )
+
+    monkeypatch.setattr(
+        sys.modules["agent.memory_provider"],
+        "spawn_context_thread",
+        host_spawn_context_thread,
+        raising=False,
+    )
+    model_fn = resolve_model_fn(profile_home, CashewConfig(llm_aux_role="memory"))
+    assert model_fn is not None
+
+    token = scoped_secret_host.scope_var.set(
+        (str(profile_home), {"SYNTHETIC_SERVICE_KEY": "cred-via-host-helper"})
+    )
+    try:
+        assert model_fn("via helper") == "ok:cred-via-host-helper"
+    finally:
+        scoped_secret_host.scope_var.reset(token)
+
+    assert helper_names == ["cashew-auxiliary-call"]
+
+
+def test_interleaved_synthetic_profiles_never_inherit_each_others_credentials(
+    scoped_secret_host, tmp_path
+):
+    home_a = tmp_path / "profile-a"
+    home_b = tmp_path / "profile-b"
+    scoped_secret_host.profiles[str(home_a)] = {
+        "auxiliary": {"memory": {"provider": "fake"}}
+    }
+    scoped_secret_host.profiles[str(home_b)] = {
+        "auxiliary": {"memory": {"provider": "fake"}}
+    }
+    model_a = resolve_model_fn(home_a, CashewConfig(llm_aux_role="memory"))
+    model_b = resolve_model_fn(home_b, CashewConfig(llm_aux_role="memory"))
+    assert model_a is not None and model_b is not None
+
+    # Interleaved calls in each profile's own scope resolve their own secret.
+    tok_a = scoped_secret_host.scope_var.set(
+        (str(home_a), {"SYNTHETIC_SERVICE_KEY": "secret-a"})
+    )
+    try:
+        assert model_a("from a") == "ok:secret-a"
+        # Calling profile B's model from profile A's scope must NOT inherit secret-a.
+        assert model_b("wrong scope") == ""
+    finally:
+        scoped_secret_host.scope_var.reset(tok_a)
+
+    tok_b = scoped_secret_host.scope_var.set(
+        (str(home_b), {"SYNTHETIC_SERVICE_KEY": "secret-b"})
+    )
+    try:
+        assert model_b("from b") == "ok:secret-b"
+        # Calling profile A's model from profile B's scope must NOT inherit secret-b.
+        assert model_a("wrong scope") == ""
+    finally:
+        scoped_secret_host.scope_var.reset(tok_b)
+
+    assert scoped_secret_host.observed_calls == [
+        (str(home_a), "secret-a", "memory"),
+        (str(home_b), "secret-b", "memory"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "auxiliary_config",
+    [
+        {},
+        {"memory": None},
+        {"memory": {}},
+        {"memory": {"provider": ""}},
+        {"memory": {"provider": 123}},
+    ],
+)
+def test_scoped_missing_or_malformed_role_still_falls_back_to_heuristic(
+    scoped_secret_host, tmp_path, auxiliary_config
+):
+    profile_home = tmp_path / "profile-bad-role"
+    scoped_secret_host.profiles[str(profile_home)] = {"auxiliary": auxiliary_config}
+
+    token = scoped_secret_host.scope_var.set(
+        (str(profile_home), {"SYNTHETIC_SERVICE_KEY": "secret-unused"})
+    )
+    try:
+        assert (
+            resolve_model_fn(profile_home, CashewConfig(llm_aux_role="memory")) is None
+        )
+    finally:
+        scoped_secret_host.scope_var.reset(token)
+
+    assert scoped_secret_host.observed_calls == []
+
+
+def test_scoped_auxiliary_worker_preserves_deadline_behavior(
+    scoped_secret_host, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(config_module, "_AUXILIARY_DEADLINE_SECONDS", 0.03)
+    monkeypatch.setattr(config_module._AUXILIARY_CALL_GATE, "outstanding", 0)
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_builder(home, secret):
+        def _respond(_):
+            started.set()
+            release.wait(timeout=2)
+            return _response(f"late:{secret}")
+
+        return _FakeClient(_respond)
+
+    scoped_secret_host.client_factory["builder"] = slow_builder
+    profile_home = tmp_path / "profile-deadline"
+    scoped_secret_host.profiles[str(profile_home)] = {
+        "auxiliary": {"memory": {"provider": "fake"}}
+    }
+    model_fn = resolve_model_fn(profile_home, CashewConfig(llm_aux_role="memory"))
+    assert model_fn is not None
+
+    token = scoped_secret_host.scope_var.set(
+        (str(profile_home), {"SYNTHETIC_SERVICE_KEY": "secret-deadline"})
+    )
+    try:
+        assert model_fn("slow request") == ""
+        assert started.wait(timeout=1)
+        assert scoped_secret_host.observed_calls == [
+            (str(profile_home), "secret-deadline", "memory")
+        ]
+    finally:
+        scoped_secret_host.scope_var.reset(token)
+        release.set()
+        deadline = time.monotonic() + 1
+        while (
+            config_module._AUXILIARY_CALL_GATE.outstanding
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+
+    assert config_module._AUXILIARY_CALL_GATE.outstanding == 0
+
+
+def test_sync_and_prefetch_workers_preserve_scoped_credentials_and_isolate_turns(
+    scoped_secret_host, tmp_path, monkeypatch
+):
+    from plugins.memory.cashew import CashewMemoryProvider
+    from plugins.memory.cashew._vendor.core import session as core_session
+
+    home_a = tmp_path / "sync-profile-a"
+    home_b = tmp_path / "sync-profile-b"
+    home_a.mkdir()
+    home_b.mkdir()
+    scoped_secret_host.profiles[str(home_a)] = {
+        "auxiliary": {"memory": {"provider": "fake"}}
+    }
+    scoped_secret_host.profiles[str(home_b)] = {
+        "auxiliary": {"memory": {"provider": "fake"}}
+    }
+    (home_a / "cashew.json").write_text('{"llm_aux_role": "memory"}', encoding="utf-8")
+    (home_b / "cashew.json").write_text('{"llm_aux_role": "memory"}', encoding="utf-8")
+
+    sync_outputs: list[str] = []
+    prefetch_cues: list[str] = []
+    sync_event = threading.Event()
+    prefetch_event = threading.Event()
+
+    def fake_end_session(db_path, session_id, conversation_text, model_fn=None):
+        assert model_fn is not None
+        sync_outputs.append(model_fn("sync extraction"))
+        sync_event.set()
+        return SimpleNamespace(new_nodes=[], new_edges=[], updated_nodes=[])
+
+    monkeypatch.setattr(core_session, "end_session", fake_end_session)
+
+    def _run_profile_checks(
+        home: Any, session_id: str, turns: list[tuple[str | None, str, str]]
+    ) -> None:
+        provider = CashewMemoryProvider()
+        provider.initialize(session_id, hermes_home=str(home))
+
+        def _stub_prefetch(cue, request):
+            prefetch_cues.append(cue)
+            prefetch_event.set()
+            return []
+
+        monkeypatch.setattr(provider, "_prefetch_nodes_for_cue", _stub_prefetch)
+        try:
+            for secret, expected_sync, expected_cue in turns:
+                sync_outputs.clear()
+                prefetch_cues.clear()
+                sync_event.clear()
+                prefetch_event.clear()
+                if secret is not None:
+                    token = scoped_secret_host.scope_var.set(
+                        (str(home), {"SYNTHETIC_SERVICE_KEY": secret})
+                    )
+                else:
+                    token = None
+                try:
+                    provider.sync_turn(f"user-{secret}", f"assistant-{secret}")
+                finally:
+                    if token is not None:
+                        scoped_secret_host.scope_var.reset(token)
+
+                assert sync_event.wait(timeout=5)
+                assert sync_outputs == [expected_sync]
+
+                if secret is not None:
+                    token = scoped_secret_host.scope_var.set(
+                        (str(home), {"SYNTHETIC_SERVICE_KEY": secret})
+                    )
+                else:
+                    token = None
+                try:
+                    provider.queue_prefetch(f"raw-query-{secret}")
+                finally:
+                    if token is not None:
+                        scoped_secret_host.scope_var.reset(token)
+
+                assert prefetch_event.wait(timeout=5)
+                assert prefetch_cues == [expected_cue]
+        finally:
+            provider.shutdown()
+
+    # Profile A: scoped turn -> rotated scoped turn -> unscoped fail-closed turn.
+    _run_profile_checks(
+        home_a,
+        "sess-a",
+        [
+            ("worker-secret-a1", "ok:worker-secret-a1", "ok:worker-secret-a1"),
+            ("worker-secret-a2", "ok:worker-secret-a2", "ok:worker-secret-a2"),
+            (None, "", "raw-query-None"),
+        ],
+    )
+
+    # Profile B: separate profile resolves its own scoped credentials cleanly.
+    _run_profile_checks(
+        home_b,
+        "sess-b",
+        [
+            ("worker-secret-b1", "ok:worker-secret-b1", "ok:worker-secret-b1"),
+        ],
+    )

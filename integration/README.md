@@ -115,10 +115,13 @@ env -u PYTHONPATH "$WHEEL_VENV/bin/python" -B integration/run_wheel_host.py \
   --hermes-source "$HERMES_110_SOURCE" --wheel "$CANDIDATE_WHEEL"
 ```
 
-The verifier rejects untracked and ignored files such as bytecode or generated
-metadata in the reference checkout. The runtime uses isolated Python without a
-Hermes `PYTHONPATH` or interpreter wrapper; a temporary `.pth` in each
-disposable virtual environment supplies only the offline embedding fixture.
+The runner verifies the reference checkout and each installed editable checkout
+before and after the trial. Only the six generated setuptools metadata files
+under `hermes_agent.egg-info/` are permitted in the editable checkouts. Local
+changes, ignored `.env` or bytecode, and symlinked metadata are rejected. Keep
+the disposable venvs outside the editable checkouts. The runtime uses isolated
+Python without a Hermes `PYTHONPATH` or interpreter wrapper; a temporary `.pth`
+in each disposable venv supplies only the offline embedding fixture.
 
 This runner checks installed provider bytes against the supplied wheel.
 Hermes' actual regular `plugins` package discovers and activates Cashew from

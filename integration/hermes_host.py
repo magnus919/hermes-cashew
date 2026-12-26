@@ -9,6 +9,14 @@ import sys
 from pathlib import Path
 
 HERMES_110_REVISION = "064c0c9df2d1df27a813b5978bcd11fd757dcb2d"
+_EDITABLE_METADATA = {
+    "PKG-INFO",
+    "SOURCES.txt",
+    "dependency_links.txt",
+    "entry_points.txt",
+    "requires.txt",
+    "top_level.txt",
+}
 
 
 def _git_source(source: Path, *args: str) -> str:
@@ -27,7 +35,7 @@ def _git_source(source: Path, *args: str) -> str:
     )
 
 
-def _reject_ignored_source(source: Path) -> None:
+def _reject_ignored_source(source: Path, *, editable: bool = False) -> None:
     ignored = _git_source(
         source,
         "ls-files",
@@ -37,11 +45,23 @@ def _reject_ignored_source(source: Path) -> None:
         "--directory",
         "-z",
     ).split("\0")
-    unexpected = [entry for entry in ignored if entry and entry != ".venv/"]
-    if unexpected:
-        raise ValueError(
-            f"Hermes checkout contains an ignored source input: {unexpected[0]}"
-        )
+    for entry in filter(None, ignored):
+        if not editable and entry == ".venv/":
+            continue
+        if editable and entry == "hermes_agent.egg-info/":
+            metadata = source / "hermes_agent.egg-info"
+            if (
+                metadata.is_dir()
+                and not metadata.is_symlink()
+                and all(
+                    item.name in _EDITABLE_METADATA
+                    and not item.is_symlink()
+                    and item.is_file()
+                    for item in metadata.iterdir()
+                )
+            ):
+                continue
+        raise ValueError(f"Hermes checkout contains an ignored source input: {entry}")
 
 
 def _reject_masked_source(source: Path) -> None:
@@ -53,8 +73,8 @@ def _reject_masked_source(source: Path) -> None:
             )
 
 
-def verify_hermes_110(source: Path) -> None:
-    """Verify the exact tag, permitting only the host dependency virtualenv."""
+def verify_hermes_110(source: Path, *, editable: bool = False) -> None:
+    """Verify exact tagged source, allowing only dependency venv or editable metadata."""
     for args, expected in (
         (["rev-parse", "--show-toplevel"], str(source.resolve())),
         (["rev-parse", "HEAD"], HERMES_110_REVISION),
@@ -65,7 +85,7 @@ def verify_hermes_110(source: Path) -> None:
             raise ValueError(
                 f"Hermes source failed git {' '.join(args)}: {actual[:400]}"
             )
-    _reject_ignored_source(source)
+    _reject_ignored_source(source, editable=editable)
     _reject_masked_source(source)
 
 

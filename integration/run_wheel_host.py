@@ -17,11 +17,10 @@ import sysconfig
 import tempfile
 import zipfile
 from contextlib import ExitStack, closing
-from importlib.metadata import distribution
+from importlib.metadata import Distribution, distribution
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import unquote, urlsplit
-
-import tomllib
 
 ENTRY_GROUP = "hermes_agent.memory_providers"
 PACKAGE = "hermes_cashew"
@@ -29,6 +28,11 @@ SENTENCE = "Orchid lighthouse"
 UPGRADE_SENTENCE = "Amber observatory"
 PREVIOUS_SHA256 = "98a971170f5150b6dfe5a2909cb61d55641d0f2be14dce6401c17542bd680b25"
 SCRIPT = Path(__file__).resolve()
+
+
+class HostInstallation(NamedTuple):
+    purelib: Path
+    source: Path
 
 
 def _installed_package(wheel: Path, *, previous: bool = False) -> Path:
@@ -68,19 +72,76 @@ def _installed_package(wheel: Path, *, previous: bool = False) -> Path:
     return package
 
 
-def _assert_installed_host(source: Path) -> None:
+def _editable_host_source(purelib: Path) -> Path:
+    (installed,) = Distribution.discover(name="hermes-agent", path=[str(purelib)])
+    direct = json.loads(installed.read_text("direct_url.json") or "{}")
+    if direct.get("dir_info", {}).get("editable") is not True:
+        raise ValueError("install Hermes with --no-deps --editable in the host venv")
+    url = urlsplit(direct["url"])
+    if url.scheme != "file" or url.netloc or not url.path.startswith("/"):
+        raise ValueError("expected a local Hermes editable installation")
+    return Path(unquote(url.path)).resolve()
+
+
+def _probe_editable_host(
+    python: str, *, cwd: Path, env: dict[str, str]
+) -> HostInstallation:
+    # Python 3.14 still resolves the venv with -S, without running its .pth files.
+    output = subprocess.check_output(
+        [
+            python,
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            "import json, runpy, sys, sysconfig; from pathlib import Path; "
+            "assert sys.prefix != sys.base_prefix; "
+            "purelib = Path(sysconfig.get_path('purelib')).resolve(); "
+            "source = runpy.run_path(sys.argv[1])['_editable_host_source'](purelib); "
+            "print(json.dumps([str(purelib), str(source)]))",
+            str(SCRIPT),
+        ],
+        text=True,
+        timeout=10,
+        cwd=cwd,
+        env=env,
+    )
+    purelib, source = json.loads(output)
+    return HostInstallation(Path(purelib), Path(source))
+
+
+def _verify_editable_hosts(
+    reference: Path, pythons: list[str], *, cwd: Path, env: dict[str, str]
+) -> list[HostInstallation]:
+    from hermes_host import verify_hermes_110
+
+    seen_sites: set[Path] = set()
+    seen_sources = {reference}
+    hosts: list[HostInstallation] = []
+    for python in pythons:
+        host = _probe_editable_host(python, cwd=cwd, env=env)
+        purelib, source = host
+        if purelib in seen_sites or source in seen_sources:
+            raise ValueError(
+                "use separate host venvs and editable checkouts, apart from the reference"
+            )
+        verify_hermes_110(source, editable=True)
+        seen_sites.add(purelib)
+        seen_sources.add(source)
+        hosts.append(host)
+    return hosts
+
+
+def _assert_installed_host(source: Path, installation: Path) -> None:
+    import tomllib
+
     assert sys.flags.isolated and "PYTHONPATH" not in os.environ
+    assert _editable_host_source(Path(sysconfig.get_path("purelib"))) == installation
     installed = distribution("hermes-agent")
     # The v1.1.0 tag's package metadata still identifies version 1.0.6.
     with (source / "pyproject.toml").open("rb") as file:
         expected_version = tomllib.load(file)["project"]["version"]
     assert installed.version == expected_version, installed.version
-    installation = Path(sysconfig.get_path("purelib")).resolve()
-    direct = json.loads(installed.read_text("direct_url.json") or "{}")
-    if direct.get("dir_info", {}).get("editable"):
-        url = urlsplit(direct["url"])
-        assert url.scheme == "file" and not url.netloc, url
-        installation = Path(unquote(url.path)).resolve()
     for name, relative in (
         ("plugins", "plugins/__init__.py"),
         ("plugins.memory", "plugins/memory/__init__.py"),
@@ -93,8 +154,7 @@ def _assert_installed_host(source: Path) -> None:
         origin = Path(module.__file__).resolve()
         assert origin == (installation / relative).resolve(), origin
         assert origin.read_bytes() == (source / relative).read_bytes(), origin
-    if installation != source:
-        assert not any(Path(item).resolve().is_relative_to(source) for item in sys.path)
+    assert not any(Path(item).resolve().is_relative_to(source) for item in sys.path)
 
 
 def _eligible_node(db: Path, node_id: str = "wheel-orphan") -> None:
@@ -118,13 +178,13 @@ def _assert_embedding(
         )
 
 
-def _seed_previous(wheel: Path, source: Path) -> None:
+def _seed_previous(wheel: Path, source: Path, installation: Path) -> None:
+    _assert_installed_host(source, installation)
     from agent.memory_manager import MemoryManager
     from cron.jobs import list_jobs
 
     from plugins.memory import find_provider_entry_point, load_memory_provider
 
-    _assert_installed_host(source)
     package = _installed_package(wheel, previous=True)
     assert distribution("cashew-brain").version == "1.2.1"
     assert find_provider_entry_point("cashew") is None
@@ -196,7 +256,8 @@ def _check_flat_handover(home: Path, provider) -> None:
     )
 
 
-def _exercise(wheel: Path, source: Path, *, phase: str) -> None:
+def _exercise(wheel: Path, source: Path, installation: Path, *, phase: str) -> None:
+    _assert_installed_host(source, installation)
     from agent.agent_init_memory_provider import resolve_memory_provider
     from agent.memory_manager import MemoryManager
     from cron.jobs import list_jobs
@@ -206,7 +267,6 @@ def _exercise(wheel: Path, source: Path, *, phase: str) -> None:
     from plugins import memory
 
     logging.basicConfig(level=logging.WARNING)
-    _assert_installed_host(source)
     checkout = SCRIPT.parents[1]
     assert not any(
         Path(item).resolve().is_relative_to(checkout) for item in sys.path
@@ -295,7 +355,9 @@ def _exercise(wheel: Path, source: Path, *, phase: str) -> None:
         )
 
 
-def _install_embedding_fixture(cleanup: ExitStack, purelib: str, fixture: Path) -> None:
+def _install_embedding_fixture(
+    cleanup: ExitStack, purelib: Path, fixture: Path
+) -> None:
     # Only the offline model fixture is added. The scheduler and worker
     # launch the real installed interpreter without an import-path wrapper.
     model_path = cleanup.enter_context(
@@ -333,22 +395,29 @@ def main() -> None:
         )
     source, wheel = args.hermes_source.resolve(), args.wheel.resolve()
     verify_hermes_110(source)
-    package = _installed_package(wheel)
-    print(
-        f"Hermes: {HERMES_110_REVISION}; wheel SHA-256: {hashlib.sha256(wheel.read_bytes()).hexdigest()}",
-        flush=True,
-    )
-
     with (
         tempfile.TemporaryDirectory(prefix="hermes-wheel-") as tmp,
         ExitStack() as cleanup,
     ):
         root = Path(tmp).resolve()
         home = root / "profile"
-        fixture = write_embedding_fixture(root)
-        _install_embedding_fixture(cleanup, sysconfig.get_path("purelib"), fixture)
         env = isolated_env(root, home, source)
         env.pop("PYTHONPATH")
+        previous_python = (
+            str(args.previous_python.absolute()) if args.previous_python else None
+        )
+        pythons = [sys.executable]
+        if previous_python is not None:
+            pythons.append(previous_python)
+        hosts = _verify_editable_hosts(source, pythons, cwd=root, env=env)
+        package = _installed_package(wheel)
+        print(
+            f"Hermes: {HERMES_110_REVISION}; wheel SHA-256: {hashlib.sha256(wheel.read_bytes()).hexdigest()}",
+            flush=True,
+        )
+        fixture = write_embedding_fixture(root)
+        for purelib, _ in hosts:
+            _install_embedding_fixture(cleanup, purelib, fixture)
         (home / "config.yaml").write_text("memory:\n  provider: cashew\n")
         (home / "cashew.json").write_text(
             json.dumps(
@@ -363,26 +432,9 @@ def main() -> None:
                 }
             )
         )
-        if args.previous_python:
+        if previous_python is not None:
             previous = args.previous_wheel.resolve()
             assert hashlib.sha256(previous.read_bytes()).hexdigest() == PREVIOUS_SHA256
-            previous_python = str(args.previous_python.absolute())
-            previous_purelib = subprocess.check_output(
-                [
-                    previous_python,
-                    "-I",
-                    "-B",
-                    "-c",
-                    "import sys, sysconfig; assert sys.prefix != sys.base_prefix; "
-                    "print(sysconfig.get_path('purelib'))",
-                ],
-                text=True,
-                timeout=10,
-                cwd=root,
-                env=env,
-            ).strip()
-            assert previous_purelib != sysconfig.get_path("purelib")
-            _install_embedding_fixture(cleanup, previous_purelib, fixture)
             subprocess.run(
                 [
                     previous_python,
@@ -390,10 +442,11 @@ def main() -> None:
                     "-B",
                     "-c",
                     "import runpy, sys; from pathlib import Path; "
-                    "runpy.run_path(sys.argv[1])['_seed_previous'](*map(Path, sys.argv[2:4]))",
+                    "runpy.run_path(sys.argv[1])['_seed_previous'](*map(Path, sys.argv[2:]))",
                     str(SCRIPT),
                     str(previous),
                     str(source),
+                    str(hosts[1].source),
                 ],
                 check=True,
                 timeout=120,
@@ -421,10 +474,11 @@ def main() -> None:
                     "-c",
                     "import runpy, sys; from pathlib import Path; "
                     "runpy.run_path(sys.argv[1])['_exercise']("
-                    "*map(Path, sys.argv[2:4]), phase=sys.argv[4])",
+                    "*map(Path, sys.argv[2:5]), phase=sys.argv[5])",
                     str(SCRIPT),
                     str(wheel),
                     str(source),
+                    str(hosts[0].source),
                     phase,
                 ],
                 check=True,
@@ -432,6 +486,9 @@ def main() -> None:
                 env=env,
                 cwd=root,
             )
+        for host in hosts:
+            verify_hermes_110(host.source, editable=True)
+        verify_hermes_110(source)
 
 
 if __name__ == "__main__":

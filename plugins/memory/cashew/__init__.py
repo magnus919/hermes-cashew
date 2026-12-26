@@ -2937,6 +2937,20 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
             release_provider_scrub_filters()
             self._log_scrub_acquired = False
 
+    def _publish_prefetch_context(
+        self,
+        context: str,
+        db_path: pathlib.Path,
+        ledger: OutcomeLedger,
+        generation: int,
+    ) -> str:
+        with self._sync_state_lock:
+            if self._db_path == db_path and self._outcome_current_locked(
+                ledger, generation
+            ):
+                return context
+            return ""
+
     def prefetch(  # noqa: C901 - retrieval fallback branches preserve the adapter contract
         self,
         query: str,
@@ -2991,8 +3005,11 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                         len(cue),
                         len(query),
                     )
-                    return self._format_context(
+                    context = self._format_context(
                         copy.deepcopy(list(warm_result.nodes[: identity.recall_limit]))
+                    )
+                    return self._publish_prefetch_context(
+                        context, db_path, ledger, generation
                     )
                 cue_words = set(w for w in cue_lower.split() if len(w) > 3)
                 query_words = set(w for w in query_lower.split() if len(w) > 3)
@@ -3002,8 +3019,11 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                         len(cue),
                         len(query),
                     )
-                    return self._format_context(
+                    context = self._format_context(
                         copy.deepcopy(list(warm_result.nodes[: identity.recall_limit]))
+                    )
+                    return self._publish_prefetch_context(
+                        context, db_path, ledger, generation
                     )
             logger.info(
                 "prefetch warm cache MISS (%d cue(s) in cache) — falling through to cold retrieval",

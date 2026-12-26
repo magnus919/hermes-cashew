@@ -37,6 +37,56 @@ def _provider_with_mock_config(tmp_path):
     return provider
 
 
+@pytest.mark.parametrize("same_profile", [False, True])
+@pytest.mark.parametrize(
+    "query", ["postcard count collection", "collection with postcard tally"]
+)
+def test_warm_prefetch_does_not_publish_after_reinitialize(
+    tmp_path, monkeypatch, same_profile, query
+):
+    first_home = tmp_path / "a"
+    next_home = first_home if same_profile else tmp_path / "b"
+    provider = CashewMemoryProvider()
+    formatting = threading.Event()
+    resume = threading.Event()
+    format_context = provider._format_context
+    touch = MagicMock()
+    monkeypatch.setattr(provider, "_update_access_metrics", touch)
+
+    def delayed_format(nodes):
+        output = format_context(nodes)
+        if threading.current_thread() is not threading.main_thread():
+            formatting.set()
+            assert resume.wait(5)
+        return output
+
+    monkeypatch.setattr(provider, "_format_context", delayed_format)
+    cue = "postcard count collection"
+    try:
+        provider.initialize("same-session", hermes_home=str(first_home))
+        assert provider._embedding_identity_ready
+        _stage_prefetch_result(
+            provider, [cue], [{"id": "old", "content": "snapshot-a"}]
+        )
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            call = pool.submit(provider.prefetch, query, session_id="same-session")
+            try:
+                assert formatting.wait(5)
+                provider.shutdown()
+                provider.initialize("same-session", hermes_home=str(next_home))
+                assert provider._embedding_identity_ready
+                _stage_prefetch_result(
+                    provider, [cue], [{"id": "new", "content": "snapshot-b"}]
+                )
+            finally:
+                resume.set()
+            assert call.result(timeout=5) == ""
+        assert "snapshot-b" in provider.prefetch(query, session_id="same-session")
+        touch.assert_not_called()
+    finally:
+        provider.shutdown()
+
+
 def _half_state_provider():
     """Create a provider in half-state (_config is None)."""
     provider = CashewMemoryProvider()

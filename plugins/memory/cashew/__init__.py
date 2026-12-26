@@ -13,7 +13,7 @@ import queue
 import sqlite3
 import threading
 import time
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, cast
 
 from . import embedding_compat as _embedding_compat
 from . import storage
@@ -1918,16 +1918,13 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
     def _create_insight_nodes_unlocked(self, items: list[dict]) -> int:
         """Create insight/observation nodes in the Cashew graph.
 
-        Uses upstream _create_node / _set_node_tags for persistence, then
-        calls embed_nodes to generate embeddings. Returns node count.
-
         Silent-degrades: logs warning on failure, never raises.
         """
         if not self._embedding_identity_ready:
             return 0
 
+        from ._vendor.core.db import connect, set_node_tags
         from ._vendor.core.embeddings import embed_nodes
-        from ._vendor.core.session import _create_node, _set_node_tags
 
         db_path = str(self._db_path)
         count = 0
@@ -1942,15 +1939,16 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                 continue
 
             try:
-                node_id = _create_node(
-                    db_path=db_path,
-                    content=content.strip(),
-                    node_type=node_type,
-                    session_id="pre_compress",
-                    domain=domain,
+                node_id = self._insert_pre_compression_insight(
+                    db_path, content.strip(), node_type, domain
                 )
                 if tags and isinstance(tags, list):
-                    _set_node_tags(db_path, node_id, tags)
+                    tags_text = ",".join(
+                        tag.strip().lower() for tag in tags if tag.strip()
+                    )
+                    with contextlib.closing(connect(db_path)) as conn:
+                        set_node_tags(conn, node_id, tags_text)
+                        conn.commit()
                 count += 1
             except Exception:
                 logger.warning("on_pre_compress: failed to create node", exc_info=True)
@@ -1963,6 +1961,24 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                 logger.warning("on_pre_compress: embedding failed", exc_info=True)
 
         return count
+
+    @staticmethod
+    def _insert_pre_compression_insight(
+        db_path: str, content: str, node_type: str, domain: str
+    ) -> str:
+        # The public end_session API re-extracts and links, unlike a node insert.
+        from ._vendor.core.session import _create_node
+
+        return cast(
+            str,
+            _create_node(
+                db_path=db_path,
+                content=content,
+                node_type=node_type,
+                session_id="pre_compress",
+                domain=domain,
+            ),
+        )
 
     def on_session_end(self, messages: list) -> None:
         """Session boundary notification.

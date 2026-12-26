@@ -408,6 +408,72 @@ Both tools are registered automatically when Hermes loads the plugin.
 On each session start, `prefetch()` retrieves relevant context from the graph
 and injects it into the system prompt.
 
+### Owner-reviewed dates for current recall (optional)
+
+If your bundled engine supports reviewed current recall, you can ask a direct
+question such as **What is the current postcard count?** Cashew can prefer the
+newer of similarly relevant facts only when you have reviewed their dates.
+Ordinary and historical questions retain normal ranking. No settings or
+memory-writing tools enable this feature.
+
+To opt in, create `$HERMES_HOME/cashew/current-recall.json` in the intended
+profile. Use the configured graph's canonical path relative to that profile
+and the exact node IDs, content, event timestamps, and source values stored in
+the graph. For example, inspect a disposable or intended profile locally with
+SQLite in read-only mode (substitute the configured graph path if different):
+
+```sh
+sqlite3 -readonly "$HERMES_HOME/cashew/brain.db" \
+  "SELECT id, content, referent_time, source_file FROM thought_nodes
+   WHERE content LIKE '%postcard%';"
+```
+
+Independently verify the exact stored facts and event dates against a trusted
+source before adding them. Stored values alone are not attestations, even if
+the writer was given a default date or date inference was off. Assign the same
+`fact_group` only to records measuring the same subject, property, scope, and
+units. Use the exact, case-sensitive topic phrase you will ask about. For
+“What is the current postcard count?”, use `postcard count`, not `postcard`,
+`Postcard Count`, or an alias. Shop stock, postage, and plans to send postcards
+do not belong to that group. Cashew never infers groups. Historical,
+time-qualified, or comparison questions keep ordinary recall. A group must be
+printable, nonblank, at most 128 UTF-8 bytes, and have no surrounding
+whitespace. For example, with synthetic records:
+
+```json
+{
+  "version": 1,
+  "graph": "cashew/brain.db",
+  "records": {
+    "old-node-id": {
+      "content": "My postcard count is 17.",
+      "referent_time": "2026-01-01T12:00:00Z",
+      "source_file": "postcard-inventory",
+      "fact_group": "postcard count"
+    },
+    "new-node-id": {
+      "content": "My postcard count is 25.",
+      "referent_time": "2026-02-01T12:00:00+00:00",
+      "source_file": null,
+      "fact_group": "postcard count"
+    }
+  }
+}
+```
+
+Use a regular UTF-8 file owned by the account running Hermes (for example,
+mode `0600`), with at most 32 records and 64 KiB total. Neither the file nor its
+containing directory may be group- or world-writable. `source_file` is only a
+stored label to match, not a file Cashew opens. Dates must include a timezone
+and cannot be in the future. Remove or atomically replace the file to revoke
+or update it; no restart is required. Cashew never creates the file or rewrites
+stored text, dates, or sources from it. Fresh results still receive their
+normal access counts. Missing, invalid, or mismatched attestations are not
+trusted, and older engines keep normal recall. An eligible current question
+uses fresh results instead of a warm result only when the engine verifies
+an unambiguous current choice among closely ranked records from different UTC
+days. If it cannot, ordinary recall and warm behavior stay unchanged.
+
 ## Privacy Controls (Optional)
 
 Nodes in the thought graph can carry tags. The `cashew_query` tool accepts an

@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List
 from . import embedding_compat as _embedding_compat
 from .admission import (
     OperationAdmissionError,
+    OperationAdmissionTimeoutError,
     admit_operation,
     current_admission,
 )
@@ -842,6 +843,7 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                     self._cache_writes_disabled,
                     self._sqlite_policy_reason,
                 ) = _sqlite_profile_policy(self._db_path)
+                journal_bootstrap_contended = False
                 if self._read_only_mode:
                     # Existing WAL on an affected runtime is never opened by
                     # Cashew's write-capable upstream APIs. Keyword recall
@@ -862,7 +864,13 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                                 self._config.embedding_model
                             ),
                         )
-                    except (MaintenanceLockAcquisitionError, OperationAdmissionError):
+                    except (
+                        MaintenanceLockAcquisitionError,
+                        OperationAdmissionError,
+                    ) as exc:
+                        journal_bootstrap_contended = isinstance(
+                            exc, OperationAdmissionTimeoutError
+                        )
                         self._sqlite_bootstrap_failed = True
                         self._cache_writes_disabled = True
                         self._sqlite_policy_reason = "journal_bootstrap_unavailable"
@@ -970,7 +978,10 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                     # mutation and embedding-backed retrieval are fail-closed
                     # until a later successful initialize.
                     self._vector_available = False
-                    self._suspend_sleep_cron()
+                    # Lease contention does not invalidate a healthy peer's
+                    # profile-owned job. The job verifies identity on execution.
+                    if not journal_bootstrap_contended:
+                        self._suspend_sleep_cron()
                     self._close_embedding_runtime(self._embedding_supervisor)
                 if not self._read_only_mode:
                     self._retriever = ContextRetriever(db_path=str(self._db_path))

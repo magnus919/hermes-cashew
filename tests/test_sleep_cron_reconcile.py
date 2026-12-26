@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import sqlite3
 import sys
 import types
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from plugins.memory.cashew.cron_reconcile import (
     profile_identity,
     stage_script,
 )
+from plugins.memory.cashew.locking import try_maintenance_lock
 from plugins.memory.cashew.log_filter import (
     acquire_provider_scrub_filters,
     release_provider_scrub_filters,
@@ -147,6 +149,86 @@ def test_suspend_removes_disabled_owned_job(tmp_path, monkeypatch):
 
     assert removed == ["paused"]
     assert sys.modules["cron.jobs"].list_calls == [True]
+
+
+def _graph_identity(provider: CashewMemoryProvider):
+    with provider._operation_admission() as admission:
+        return (
+            admission.graph_path,
+            admission.model,
+            admission.embedding_dim,
+            admission.epoch,
+        )
+
+
+@pytest.mark.parametrize("invalid_identity", [False, True])
+def test_later_session_preserves_peer_cron_only_when_bootstrap_is_contended(
+    tmp_path, monkeypatch, invalid_identity
+):
+    job = _owned_job(tmp_path, "original", "every 12h")
+    removed, created, _updated, _stores = _install_fake_cron(monkeypatch, [job])
+    monkeypatch.setattr(provider_module, "_HAS_HERMES_CRON", True)
+    first = _provider(tmp_path)
+    second = CashewMemoryProvider()
+    try:
+        first.initialize("first", hermes_home=str(tmp_path))
+        assert first._embedding_identity_ready
+        assert first._sleep_cron_job_id == "original"
+        worker = first._embedding_supervisor
+        process = worker._process
+        assert process.poll() is None
+        baseline = _graph_identity(first)
+        marker = "crimson observatory"
+        with closing(sqlite3.connect(first._db_path)) as conn:
+            conn.execute(
+                "INSERT INTO thought_nodes (id, content, node_type, domain, timestamp) "
+                "VALUES ('keyword', ?, 'fact', 'test', '2026-01-01')",
+                (marker,),
+            )
+            conn.commit()
+
+        if invalid_identity:
+            with closing(sqlite3.connect(first._embedding_cache_path)) as conn:
+                conn.execute("UPDATE hermes_cashew_cache_meta SET embedding_dim = 1")
+                conn.commit()
+            second.initialize("second", hermes_home=str(tmp_path))
+        else:
+            admit = provider_module.admit_operation
+
+            def admit_without_wait(**kwargs):
+                return admit(**{**kwargs, "deadline": 0.0})
+
+            with (
+                monkeypatch.context() as patch,
+                try_maintenance_lock(first._db_path) as lock,
+            ):
+                patch.setattr(provider_module, "admit_operation", admit_without_wait)
+                assert lock is not None
+                second.initialize("second", hermes_home=str(tmp_path))
+
+        health = second.health_status()
+        assert health["reason_code"] == "identity_unresolved"
+        assert not second._embedding_identity_ready
+        assert marker in second.prefetch(marker)
+        assert second._sleep_cron_job_id is None
+        second.sync_turn("must not write", "must not write")
+        assert second._sync_queue.empty()
+        assert removed == (["original"] if invalid_identity else [])
+        assert not created
+        if not invalid_identity:
+            second.shutdown()
+            second.initialize("retry", hermes_home=str(tmp_path))
+            assert (
+                second._embedding_identity_ready and _graph_identity(second) == baseline
+            )
+            assert first._sleep_cron_job_id == second._sleep_cron_job_id == "original"
+            assert not removed and not created
+            assert first._embedding_supervisor is worker
+            assert worker._process is process and process.poll() is None
+            assert _graph_identity(first) == baseline
+    finally:
+        second.shutdown()
+        first.shutdown()
 
 
 def test_schedule_change_updates_owned_job_and_refreshes_script(tmp_path, monkeypatch):

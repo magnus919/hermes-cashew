@@ -44,6 +44,15 @@ def _reject_ignored_source(source: Path) -> None:
         )
 
 
+def _reject_masked_source(source: Path) -> None:
+    for entry in _git_source(source, "ls-files", "-v", "-z").split("\0"):
+        flag, _, filename = entry.partition(" ")
+        if flag == "S" or flag.islower():
+            raise ValueError(
+                f"Hermes tracked source is masked in the Git index: {filename}"
+            )
+
+
 def verify_hermes_110(source: Path) -> None:
     """Verify the exact tag, permitting only the host dependency virtualenv."""
     for args, expected in (
@@ -57,6 +66,7 @@ def verify_hermes_110(source: Path) -> None:
                 f"Hermes source failed git {' '.join(args)}: {actual[:400]}"
             )
     _reject_ignored_source(source)
+    _reject_masked_source(source)
 
 
 def isolated_env(root: Path, home: Path, source: Path) -> dict[str, str]:

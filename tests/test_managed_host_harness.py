@@ -11,10 +11,26 @@ import pytest
 
 from integration.hermes_host import (
     _reject_ignored_source,
+    _reject_masked_source,
     fixture_python,
     isolated_env,
     write_embedding_fixture,
 )
+
+
+@pytest.mark.parametrize("flag", ["--skip-worktree", "--assume-unchanged"])
+def test_masked_tracked_source_is_rejected(tmp_path: Path, flag: str) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(tmp_path), *args], check=True, timeout=30)
+
+    git("init", "-q")
+    (tmp_path / "tracked.py").write_text("VALUE = 1\n")
+    git("add", "tracked.py")
+    _reject_masked_source(tmp_path)
+    git("update-index", flag, "tracked.py")
+    (tmp_path / "tracked.py").write_text("VALUE = 2\n")
+    with pytest.raises(ValueError, match="masked in the Git index: tracked.py"):
+        _reject_masked_source(tmp_path)
 
 
 def test_only_dependency_virtualenv_may_be_ignored_in_host_checkout(

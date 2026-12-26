@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
 import pathlib
 import re
 import sqlite3
+import tempfile
+from contextlib import closing
+from datetime import datetime, timedelta
 from typing import Any
 
 from .admission import (
@@ -415,8 +419,10 @@ def embedding_dimensions(db_path: pathlib.Path) -> tuple[set[int], int | None]:
     conn.execute("PRAGMA busy_timeout=5000")
     try:
         rows = conn.execute(
-            "SELECT DISTINCT LENGTH(vector) / 4 FROM embeddings "
-            "WHERE vector IS NOT NULL"
+            "SELECT DISTINCT CASE "
+            "WHEN TYPEOF(vector) = 'blob' AND LENGTH(vector) % 4 = 0 "
+            "THEN LENGTH(vector) / 4 ELSE 0 END "
+            "FROM embeddings WHERE vector IS NOT NULL"
         ).fetchall()
         stored_dims = {int(row[0]) for row in rows if row[0] is not None}
         vec_row = conn.execute(
@@ -443,6 +449,141 @@ def _restore_embedding_backup(db_path: pathlib.Path, backup_path: pathlib.Path) 
         source.close()
 
 
+def _create_embedding_backup(db_path: pathlib.Path) -> pathlib.Path:
+    """Take a committed SQLite snapshot without the upstream file-copy fallback."""
+    backup_dir = db_path.parent / "backups"
+    backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        prefix=".embedding-migration-", dir=backup_dir, delete=False
+    ) as handle:
+        temporary = pathlib.Path(handle.name)
+    try:
+        with (
+            closing(
+                sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            ) as source,
+            closing(sqlite3.connect(temporary)) as backup,
+        ):
+            source.backup(backup)
+            _load_vec_extension(backup)
+            if backup.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                raise sqlite3.DatabaseError("embedding backup failed its SQLite check")
+        stamp = datetime.now()
+        while True:
+            target = backup_dir / f"graph.db.{stamp:%Y-%m-%dT%H-%M-%S}"
+            try:
+                os.link(temporary, target)
+                return target
+            except FileExistsError:
+                # Fast retries must never overwrite the earlier recovery point.
+                stamp += timedelta(seconds=1)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _load_vec_extension(conn: sqlite3.Connection) -> bool:
+    enabled = False
+    try:
+        conn.enable_load_extension(True)
+        enabled = True
+        import sqlite_vec
+
+        sqlite_vec.load(conn)
+        return True
+    except Exception:
+        return False
+    finally:
+        if enabled:
+            conn.enable_load_extension(False)
+
+
+def _has_ambiguous_embeddings(
+    conn: sqlite3.Connection, table: str, *, allow_gc_residue: bool = False
+) -> bool:
+    missing_node = "n.id IS NULL"
+    if allow_gc_residue and {"id", "node_id", "decay_reason"} <= {
+        row[1] for row in conn.execute("PRAGMA table_info(decay_audit)")
+    }:
+        # Hard GC records its decision and commits the node and ordinary-row
+        # deletes before sqlite-vec compaction runs in the pinned sleep cycle.
+        missing_node += (
+            " AND COALESCE((SELECT a.decay_reason FROM decay_audit a "
+            "WHERE a.node_id=e.node_id ORDER BY a.id DESC LIMIT 1), '') != 'gc_fitness'"
+        )
+    return (
+        conn.execute(
+            f"SELECT 1 FROM {table} e LEFT JOIN thought_nodes n ON n.id = e.node_id "
+            f"WHERE ({missing_node}) OR (n.id IS NOT NULL "
+            "AND (n.decayed IS NULL OR n.decayed = 0) "
+            "AND (n.content IS NULL OR TRIM(n.content) = '')) LIMIT 1"
+        ).fetchone()
+        is not None
+    )
+
+
+def _legacy_vec_rows_are_redundant(conn: sqlite3.Connection) -> bool:
+    """A rowid-only index can be discarded only if all its bytes have a source."""
+    return (
+        conn.execute(
+            "WITH legacy AS ("
+            "SELECT embedding AS vector, COUNT(*) AS copies FROM vec_embeddings "
+            "GROUP BY embedding), ordinary AS ("
+            "SELECT vector, COUNT(*) AS copies FROM embeddings GROUP BY vector) "
+            "SELECT 1 FROM legacy LEFT JOIN ordinary USING(vector) "
+            "WHERE ordinary.copies IS NULL OR legacy.copies > ordinary.copies LIMIT 1"
+        ).fetchone()
+        is None
+    )
+
+
+def _vec_rows_match(conn: sqlite3.Connection, *, strict: bool = False) -> bool | None:
+    """Check active embedding parity when native sqlite-vec can be inspected."""
+    if not _load_vec_extension(conn):
+        return None
+    active = (
+        "(n.decayed IS NULL OR n.decayed = 0) "
+        "AND n.content IS NOT NULL AND TRIM(n.content) != ''"
+    )
+    ordinary_count = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM embeddings e JOIN thought_nodes n ON n.id = e.node_id "
+            f"WHERE {active}"
+        ).fetchone()[0]
+    )
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(vec_embeddings)")}
+    if not columns:
+        return ordinary_count == 0
+    if "node_id" not in columns:
+        return (
+            ordinary_count == 0
+            and int(conn.execute("SELECT COUNT(*) FROM vec_embeddings").fetchone()[0])
+            == 0
+        )
+    if _has_ambiguous_embeddings(conn, "vec_embeddings"):
+        return False
+    vec_count, match_count = conn.execute(
+        "SELECT COUNT(*), COUNT(CASE WHEN v.embedding = e.vector THEN 1 END) "
+        "FROM vec_embeddings v CROSS JOIN thought_nodes n ON n.id = v.node_id "
+        f"LEFT JOIN embeddings e ON e.node_id = v.node_id WHERE {active}"
+    ).fetchone()
+    if ordinary_count != vec_count or ordinary_count != match_count:
+        return False
+    return (
+        not strict
+        or conn.execute("SELECT COUNT(*) FROM vec_embeddings").fetchone()[0]
+        == ordinary_count
+    )
+
+
+def _vec_repair_required(db_path: pathlib.Path) -> bool:
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        try:
+            return _vec_rows_match(conn) is False
+        except sqlite3.OperationalError:
+            # The extension is present but could not inspect this index.
+            return True
+
+
 def _active_embedding_ids(db_path: pathlib.Path) -> set[str]:
     """Return the exact upstream rows a migration is expected to re-embed."""
     conn = sqlite3.connect(str(db_path))
@@ -455,6 +596,33 @@ def _active_embedding_ids(db_path: pathlib.Path) -> set[str]:
         return {str(row[0]) for row in rows}
     finally:
         conn.close()
+
+
+def _can_rebuild_embeddings(db_path: pathlib.Path) -> bool:
+    """Distinguish audited inactive nodes from vectors of unknown provenance."""
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        try:
+            if _has_ambiguous_embeddings(conn, "embeddings"):
+                return False
+            if (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name = 'vec_embeddings'"
+                ).fetchone()
+                is None
+            ):
+                return True
+            if not _load_vec_extension(conn):
+                return False
+            columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(vec_embeddings)")
+            }
+            if "node_id" not in columns:
+                return _legacy_vec_rows_are_redundant(conn)
+            return not _has_ambiguous_embeddings(
+                conn, "vec_embeddings", allow_gc_residue=True
+            )
+        except sqlite3.Error:
+            return False
 
 
 def _active_embedding_models(db_path: pathlib.Path) -> set[str]:
@@ -478,13 +646,12 @@ def _migration_postconditions(
     expected_ids: set[str],
     expected_model: str,
     expected_dimension: int,
-    vec_dimension: int | None,
 ) -> None:
     """Validate every active embedding before retaining destructive work."""
     conn = sqlite3.connect(str(db_path))
     try:
         rows = conn.execute(
-            "SELECT e.node_id, e.model, LENGTH(e.vector) / 4 "
+            "SELECT e.node_id, e.model, TYPEOF(e.vector), LENGTH(e.vector) "
             "FROM embeddings e JOIN thought_nodes n ON n.id = e.node_id "
             "WHERE (n.decayed IS NULL OR n.decayed = 0) "
             "AND n.content IS NOT NULL AND TRIM(n.content) != ''"
@@ -493,39 +660,14 @@ def _migration_postconditions(
         if actual_ids != expected_ids:
             raise RuntimeError("migration postcondition active node IDs mismatch")
         if any(
-            row[1] != expected_model or int(row[2]) != expected_dimension
+            row[1] != expected_model
+            or row[2] != "blob"
+            or row[3] != expected_dimension * 4
             for row in rows
         ):
             raise RuntimeError("migration postcondition model or dimension mismatch")
-        if vec_dimension is not None:
-            extension_enabled = False
-            try:
-                conn.enable_load_extension(True)
-                extension_enabled = True
-                import sqlite_vec
-
-                sqlite_vec.load(conn)
-            except Exception:
-                # sqlite-vec is optional at this boundary. A platform can
-                # retain its schema while losing the native extension;
-                # exact ordinary embedding identity still authorizes the
-                # ready BFS path, while finalization reports vec degraded.
-                logger.info(
-                    "sqlite-vec unavailable during migration postcondition validation; "
-                    "skipping vec row check"
-                )
-            else:
-                vec_ids = {
-                    str(row[0])
-                    for row in conn.execute(
-                        "SELECT node_id FROM vec_embeddings"
-                    ).fetchall()
-                }
-                if vec_ids != expected_ids:
-                    raise RuntimeError("migration postcondition vec node IDs mismatch")
-            finally:
-                if extension_enabled:
-                    conn.enable_load_extension(False)
+        if _vec_rows_match(conn, strict=True) is False:
+            raise RuntimeError("migration postcondition vec IDs or values mismatch")
     finally:
         conn.close()
 
@@ -564,6 +706,7 @@ def embedding_migration_required(
         or model_mismatch
         or persisted_model_mismatch
         or persisted_dim_mismatch
+        or _vec_repair_required(db_path)
     )
 
 
@@ -604,14 +747,22 @@ def repair_embedding_dimension(
         or model_mismatch
         or persisted_model_mismatch
         or persisted_dim_mismatch
+        or _vec_repair_required(db_path)
     ):
         return True
 
-    from ._vendor.core.backup import create_backup
-
-    backup_dir = db_path.parent / "backups"
-    backup = create_backup(str(db_path), str(backup_dir))
-    if backup is None:
+    expected_ids = _active_embedding_ids(db_path)
+    if not _can_rebuild_embeddings(db_path):
+        logger.warning(
+            "embedding identity mismatch with no authoritative node content; "
+            "preserving existing vectors"
+        )
+        return False
+    try:
+        # The pinned rebuild excludes decayed nodes. Keep their original vectors
+        # in the verified backup, not in the live index under the new identity.
+        backup_path = _create_embedding_backup(db_path)
+    except (OSError, sqlite3.Error):
         logger.warning(
             "embedding identity mismatch detected (stored=%s models=%s vec=%s expected=%s/%s), "
             "but backup failed; migration skipped",
@@ -620,11 +771,10 @@ def repair_embedding_dimension(
             vec_dim,
             model,
             expected_dim,
+            exc_info=True,
         )
         return False
 
-    backup_path = pathlib.Path(backup)
-    expected_ids = _active_embedding_ids(db_path)
     expected_count = len(expected_ids)
     try:
         from ._vendor.scripts.migrate_embeddings import migrate_embeddings
@@ -652,7 +802,6 @@ def repair_embedding_dimension(
             expected_ids=expected_ids,
             expected_model=model,
             expected_dimension=expected_dim,
-            vec_dimension=vec_after,
         )
     except Exception:
         logger.warning(

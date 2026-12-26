@@ -28,6 +28,8 @@ STORAGE_CASES = {
         "stale-canonical-vec",
         "pinned decay history and live model migration",
         "unreconstructable canonical vec preserved",
+        "audited hard-GC residue cleared on restart",
+        "unmapped legacy rowid vector preserved",
         "unsupported native vector extension",
         "retry in fresh process and unchanged restart",
         "child interruption, keyword fallback, backup restore, retry",

@@ -53,6 +53,8 @@ def test_restore_probe_receipt_is_required_and_exact(failure: str) -> None:
         "changed-fingerprint",
         "revoked",
         "no-op-verify",
+        "audited hard-GC residue cleared on restart",
+        "unmapped legacy rowid vector preserved",
         "missing-backup-member",
         "wrong-restored-graph",
     ],
@@ -151,7 +153,7 @@ def test_terminal_evidence_connects_producer_to_release_consumer(
         receipt(phase, case)
         for phase, cases in evidence.STORAGE_CASES.items()
         for case in cases
-        if not (failure == "no-op-verify" and phase == "verify")
+        if case != failure and not (failure == "no-op-verify" and phase == "verify")
     )
     rows.extend(
         (
@@ -204,6 +206,8 @@ def test_terminal_evidence_connects_producer_to_release_consumer(
                 "changed-fingerprint": "does not match the trusted approvals",
                 "revoked": "unchanged maintainer approval",
                 "no-op-verify": "missing storage probe receipts",
+                "audited hard-GC residue cleared on restart": "missing storage probe receipts",
+                "unmapped legacy rowid vector preserved": "missing storage probe receipts",
                 "missing-backup-member": "terminal backup evidence lacks the custom migration graph",
                 "wrong-restored-graph": "missing or mismatched managed custom graph",
             }[failure],

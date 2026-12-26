@@ -7,7 +7,7 @@ import threading
 import time
 import types
 
-from plugins.memory.cashew import CashewMemoryProvider
+from plugins.memory.cashew import CashewMemoryProvider, storage
 
 
 def _wait_for(predicate, timeout: float = 2.0) -> None:
@@ -84,8 +84,8 @@ def test_missing_config_uses_defaults_and_reports_runtime(tmp_path):
 def test_init_vector_unavailable_reports_keyword_degradation(tmp_path, monkeypatch):
     # Vec work is deliberately finalized after backup-backed embedding repair.
     # Keep this degradation seam at that finalization boundary.
-    def vec_unavailable(provider, _db_path):
-        provider._vector_available = False
+    def vec_unavailable(_db_path, _dim):
+        return False
 
     embedded_queries: list[dict] = []
     persisted_extracts: list[dict] = []
@@ -98,7 +98,7 @@ def test_init_vector_unavailable_reports_keyword_degradation(tmp_path, monkeypat
         persisted_extracts.append(kwargs)
         return types.SimpleNamespace(new_nodes=["written"], new_edges=[])
 
-    monkeypatch.setattr(CashewMemoryProvider, "_finalize_vec_schema", vec_unavailable)
+    monkeypatch.setattr(storage, "finalize_vec_schema", vec_unavailable)
     monkeypatch.setattr(
         "plugins.memory.cashew._vendor.core.retrieval.retrieve_recursive_bfs",
         record_embedding_route,

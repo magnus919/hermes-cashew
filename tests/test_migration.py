@@ -15,8 +15,8 @@ import numpy as np
 import pytest
 
 import plugins.memory.cashew as cashew_module
-from plugins.memory.cashew import CashewMemoryProvider
-from plugins.memory.cashew.config import CashewConfig
+from plugins.memory.cashew import CashewMemoryProvider, storage
+from plugins.memory.cashew.admission import admit_operation
 from plugins.memory.cashew.cron_reconcile import cron_prompt, profile_identity
 
 
@@ -413,7 +413,7 @@ def test_initialize_backs_up_and_migrates_embedding_dimension(tmp_path, monkeypa
     p.initialize("migrate", hermes_home=str(tmp_path))
     try:
         assert p._config is not None
-        assert p._embedding_dimensions(db_path) == ({1024}, 1024)
+        assert storage.embedding_dimensions(db_path) == ({1024}, 1024)
         backups = list((db_path.parent / "backups").glob("graph.db.*"))
         assert len(backups) == 1
 
@@ -442,20 +442,20 @@ def test_initialize_finalizes_vec_when_active_identity_already_matches(
     db_path.parent.mkdir(parents=True)
     _make_dimension_mismatch_db(db_path)
     finalized: list[pathlib.Path] = []
-    real_finalize = CashewMemoryProvider._finalize_vec_schema
+    real_finalize = storage.finalize_vec_schema
 
-    def record_finalize(provider, path):
+    def record_finalize(path, dimension):
         finalized.append(path)
-        return real_finalize(provider, path)
+        return real_finalize(path, dimension)
 
-    monkeypatch.setattr(CashewMemoryProvider, "_finalize_vec_schema", record_finalize)
+    monkeypatch.setattr(storage, "finalize_vec_schema", record_finalize)
     provider = CashewMemoryProvider()
     provider.save_config({"embedding_model": "all-MiniLM-L6-v2"}, str(tmp_path))
     provider.initialize("already-matching", hermes_home=str(tmp_path))
     try:
         assert finalized == [db_path]
         assert provider._vector_available is True
-        assert provider._embedding_dimensions(db_path) == ({384}, 384)
+        assert storage.embedding_dimensions(db_path) == ({384}, 384)
     finally:
         provider.shutdown()
 
@@ -467,22 +467,26 @@ def test_existing_vec_schema_without_extension_keeps_identity_ready(
     db_path = tmp_path / "cashew" / "brain.db"
     db_path.parent.mkdir(parents=True)
     _make_dimension_mismatch_db(db_path)
-    monkeypatch.setattr(
-        "plugins.memory.cashew._vendor.scripts.migrate_embeddings.migrate_embeddings",
-        _fake_migrate_to_1024,
-    )
-
     import sqlite_vec
 
     real_load = sqlite_vec.load
-    loads = 0
+    migrated = False
 
     def unavailable_after_migration(conn):
-        nonlocal loads
-        loads += 1
-        if loads == 1:
-            return real_load(conn)
-        raise RuntimeError("sqlite-vec unavailable")
+        if migrated:
+            raise RuntimeError("sqlite-vec unavailable")
+        return real_load(conn)
+
+    def migrate_and_lose_vec(*args, **kwargs):
+        nonlocal migrated
+        result = _fake_migrate_to_1024(*args, **kwargs)
+        migrated = True
+        return result
+
+    monkeypatch.setattr(
+        "plugins.memory.cashew._vendor.scripts.migrate_embeddings.migrate_embeddings",
+        migrate_and_lose_vec,
+    )
 
     embedded_queries: list[dict] = []
     persisted_extracts: list[dict] = []
@@ -511,7 +515,7 @@ def test_existing_vec_schema_without_extension_keeps_identity_ready(
     try:
         assert provider._embedding_identity_ready is True
         assert provider._vector_available is False
-        assert provider._embedding_dimensions(db_path) == ({1024}, 1024)
+        assert storage.embedding_dimensions(db_path) == ({1024}, 1024)
 
         extract = json.loads(
             provider.handle_tool_call(
@@ -558,7 +562,7 @@ def test_pinned_upstream_migration_uses_owned_child_embedding_boundary(tmp_path)
     provider.save_config({"embedding_model": "thenlper/gte-large"}, str(tmp_path))
     provider.initialize("real-dd57-migration", hermes_home=str(tmp_path))
     try:
-        assert provider._embedding_dimensions(db_path) == ({1024}, 1024)
+        assert storage.embedding_dimensions(db_path) == ({1024}, 1024)
         conn = sqlite3.connect(str(db_path))
         try:
             assert conn.execute(
@@ -589,7 +593,7 @@ def test_pinned_upstream_migrates_same_dimension_model_identity(tmp_path):
     provider.save_config({"embedding_model": "thenlper/gte-small"}, str(tmp_path))
     provider.initialize("real-dd57-same-dimension", hermes_home=str(tmp_path))
     try:
-        assert provider._embedding_dimensions(db_path) == ({384}, 384)
+        assert storage.embedding_dimensions(db_path) == ({384}, 384)
         conn = sqlite3.connect(str(db_path))
         try:
             assert conn.execute(
@@ -622,13 +626,12 @@ def test_failed_embedding_migration_restores_backup(tmp_path, monkeypatch, caplo
         "plugins.memory.cashew._vendor.scripts.migrate_embeddings.migrate_embeddings",
         destructive_failure,
     )
-    p = CashewMemoryProvider()
-    p._config = CashewConfig(embedding_model="thenlper/gte-large")
-    p._embedding_supervisor = type("Verified", (), {"dimension": 1024})()
+    with admit_operation(graph_path=db_path, exclusive=True):
+        assert not storage.repair_embedding_dimension(
+            db_path, "thenlper/gte-large", 1024
+        )
 
-    p._repair_embedding_dimension(db_path)
-
-    assert p._embedding_dimensions(db_path) == ({384}, 384)
+    assert storage.embedding_dimensions(db_path) == ({384}, 384)
     conn = sqlite3.connect(str(db_path))
     assert conn.execute(
         "SELECT content FROM thought_nodes WHERE id='n1'"
@@ -674,8 +677,9 @@ def test_initialize_failure_restores_legacy_vec_before_wrapper_migration(
         provider.shutdown()
 
 
+@pytest.mark.parametrize("shared_script", [False, True])
 def test_unresolved_identity_is_keyword_only_and_recovers_after_reinitialize(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, shared_script
 ):
     """Repair failure admits no semantic work, but leaves safe query available."""
     db_path = tmp_path / "cashew" / "brain.db"
@@ -696,8 +700,18 @@ def test_unresolved_identity_is_keyword_only_and_recovers_after_reinitialize(
             "no_agent": True,
             "repeat": None,
         },
-        {"id": "other", "name": "unrelated-job", "script": "other.py"},
+        {
+            "id": "other",
+            "name": "unrelated-job",
+            "script": "./cashew-sleep-cycle.py" if shared_script else "other.py",
+            "enabled": False,
+        },
     ]
+    unowned = jobs[1].copy()
+    script = tmp_path / "scripts/cashew-sleep-cycle.py"
+    script.parent.mkdir()
+    prior_bytes = b"# embedded configuration for the prior model\n"
+    script.write_bytes(prior_bytes)
     created: list[dict] = []
 
     def list_jobs(*, include_disabled: bool = False):
@@ -707,6 +721,7 @@ def test_unresolved_identity_is_keyword_only_and_recovers_after_reinitialize(
     def remove_job(job_id):
         removed.append(job_id)
         jobs[:] = [job for job in jobs if job["id"] != job_id]
+        return True
 
     def create_job(**kwargs):
         created.append(kwargs)
@@ -766,6 +781,8 @@ def test_unresolved_identity_is_keyword_only_and_recovers_after_reinitialize(
         assert provider._embedding_identity_ready is False
         assert provider.health_status()["reason_code"] == "identity_unresolved"
         assert removed == ["cashew"]
+        assert jobs == [unowned] and script.read_bytes() == prior_bytes
+        assert provider._health_cron == ("conflict" if shared_script else "disabled")
         assert provider.prefetch("dimension")
         response = json.loads(
             provider.handle_tool_call("cashew_query", {"query": "dimension"})
@@ -799,6 +816,10 @@ def test_unresolved_identity_is_keyword_only_and_recovers_after_reinitialize(
         "plugins.memory.cashew._vendor.scripts.migrate_embeddings.migrate_embeddings",
         _fake_migrate_to_1024,
     )
+    if shared_script:
+        # The operator resolved the remaining unowned reference before restart.
+        jobs.clear()
+        jobs.append({**unowned, "script": "other.py"})
     monkeypatch.setattr(
         cashew_module, "_retrieve_with_embedding_wait", real_embedding_wait
     )
@@ -834,16 +855,15 @@ def test_unresolved_identity_is_keyword_only_and_recovers_after_reinitialize(
     provider.initialize("recovered", hermes_home=str(tmp_path))
     try:
         assert provider._embedding_identity_ready is True
-        assert provider._embedding_dimensions(db_path) == ({1024}, 1024)
+        assert storage.embedding_dimensions(db_path) == ({1024}, 1024)
         from plugins.memory.cashew._vendor import core
         from plugins.memory.cashew._vendor.core import (
             embedding_service as _vendor_embedding_service,  # noqa: F401
         )
 
-        service = core.embedding_service.get_default_service()
-        assert isinstance(service, cashew_module._GenerationBoundEmbeddingService)
-        assert service._supervisor is provider._embedding_supervisor
-        assert service.embed_np(["recovered generation"]).shape == (1, 1024)
+        with provider._operation_admission():
+            service = core.embedding_service.get_default_service()
+            assert service.embed_np(["recovered generation"]).shape == (1, 1024)
 
         extract = json.loads(
             provider.handle_tool_call(
@@ -899,12 +919,12 @@ def test_partial_embedding_migration_restores_backup(tmp_path, monkeypatch, capl
         "plugins.memory.cashew._vendor.scripts.migrate_embeddings.migrate_embeddings",
         incomplete_success,
     )
-    p = CashewMemoryProvider()
-    p._config = CashewConfig(embedding_model="thenlper/gte-large")
-    p._embedding_supervisor = type("Verified", (), {"dimension": 1024})()
-    p._repair_embedding_dimension(db_path)
+    with admit_operation(graph_path=db_path, exclusive=True):
+        assert not storage.repair_embedding_dimension(
+            db_path, "thenlper/gte-large", 1024
+        )
 
-    assert p._embedding_dimensions(db_path) == ({384}, 384)
+    assert storage.embedding_dimensions(db_path) == ({384}, 384)
     assert _logical_embedding_snapshot(db_path) == before
     assert "restoring pre-migration backup" in caplog.text
 
@@ -934,10 +954,10 @@ def test_migration_rolls_back_wrong_model_or_vec_identity(
         "plugins.memory.cashew._vendor.scripts.migrate_embeddings.migrate_embeddings",
         wrong_postcondition,
     )
-    p = CashewMemoryProvider()
-    p._config = CashewConfig(embedding_model="thenlper/gte-large")
-    p._embedding_supervisor = type("Verified", (), {"dimension": 1024})()
-    p._repair_embedding_dimension(db_path)
+    with admit_operation(graph_path=db_path, exclusive=True):
+        assert not storage.repair_embedding_dimension(
+            db_path, "thenlper/gte-large", 1024
+        )
 
     assert _logical_embedding_snapshot(db_path) == before
     assert "restoring pre-migration backup" in caplog.text
@@ -1006,14 +1026,17 @@ def test_embedding_migration_defers_while_sleep_lock_is_held(
     lock_fd = pathlib.Path(f"{db_path}.sleep.lock").open("a+")
     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
-        p = CashewMemoryProvider()
-        p._config = CashewConfig(embedding_model="thenlper/gte-large")
-        p._embedding_supervisor = type("Verified", (), {"dimension": 1024})()
-        p._repair_embedding_dimension(db_path)
+        provider = CashewMemoryProvider()
+        provider.save_config({"embedding_model": "thenlper/gte-large"}, str(tmp_path))
+        try:
+            provider.initialize("held-migration-lock", hermes_home=str(tmp_path))
+            assert provider.health_status()["reason_code"] == "identity_unresolved"
+        finally:
+            provider.shutdown()
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         lock_fd.close()
 
     assert called is False
-    assert p._embedding_dimensions(db_path) == ({384}, 384)
-    assert "migration deferred" in caplog.text
+    assert storage.embedding_dimensions(db_path) == ({384}, 384)
+    assert "using keyword-only recall" in caplog.text

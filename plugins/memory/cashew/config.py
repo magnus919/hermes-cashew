@@ -706,14 +706,17 @@ def _validate_host_config_file(config_path: pathlib.Path) -> bool:
 def is_memory_provider_active(
     hermes_home: str | os.PathLike[str],
     provider_name: str = "cashew",
+    *,
+    expected_origin: pathlib.Path | None = None,
 ) -> bool:
     """Check Hermes profile config through the host seam for active selection.
 
     Returns True only when the target Hermes profile selects ``provider_name``
     as its effective ``memory.provider`` and does not park or disable the
-    plugin. Fails closed when the host profile scope or config reader is
-    unavailable, raises, cannot validate the current ``config.yaml``, or
-    reports an active config parse failure (last-known-good fallback).
+    plugin. When supplied, ``expected_origin`` must also match the directory
+    selected by host discovery for this profile. Fails closed when the host
+    profile scope or config reader is unavailable, raises, cannot validate the
+    current ``config.yaml``, or reports a last-known-good fallback.
     """
     try:
         from hermes_constants import (
@@ -781,8 +784,13 @@ def is_memory_provider_active(
             parked_notice = getattr(host_memory_plugins, "parked_provider_notice", None)
             if callable(parked_notice) and parked_notice(provider_name):
                 return False
+            if expected_origin is not None:
+                finder = getattr(host_memory_plugins, "find_provider_dir", None)
+                selected = finder(provider_name) if callable(finder) else None
+                if selected is None or selected.resolve() != expected_origin.resolve():
+                    return False
         except ImportError:
-            pass
+            return expected_origin is None
         except Exception:
             logger.debug(
                 "Cashew provider activation check failed on host plugin activation seam "

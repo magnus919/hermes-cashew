@@ -630,6 +630,8 @@ def require_private_graph_file(path: Path, *, required: bool) -> None:
 
 
 def private_custom_graph(home: Path, *, required: bool) -> Path:
+    if home.resolve(strict=True) != home or not home.is_dir():
+        raise RuntimeError("non-private custom migration graph profile")
     graph = home / CUSTOM_GRAPH
     directory = home
     for component in ("cashew", "storage-migration"):

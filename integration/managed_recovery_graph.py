@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import stat
 import sys
 from contextlib import closing
 from pathlib import Path
@@ -23,7 +24,13 @@ def _encode(value: bytes) -> dict[str, str]:
 
 
 def graph_fingerprint(path: Path) -> str:
-    path = path.resolve(strict=True)
+    entry = path.lstat()
+    if (
+        path.resolve(strict=True) != path
+        or not stat.S_ISREG(entry.st_mode)
+        or entry.st_nlink != 1
+    ):
+        raise ValueError("non-private custom migration graph snapshot")
     with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn:
         conn.execute("PRAGMA query_only=ON")
         conn.enable_load_extension(True)

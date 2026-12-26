@@ -253,7 +253,7 @@ def test_noop_stock_import_cannot_leave_the_custom_graph_in_place(
 
 
 @pytest.mark.parametrize(
-    "alias", ["directory", "db-symlink", "db-hardlink", "wal-symlink"]
+    "alias", ["profile", "directory", "db-symlink", "db-hardlink", "wal-symlink"]
 )
 def test_custom_graph_aliases_are_rejected_before_seed_copy_or_restore(
     tmp_path: Path,
@@ -269,11 +269,13 @@ def test_custom_graph_aliases_are_rejected_before_seed_copy_or_restore(
     sibling.parent.mkdir(parents=True)
     make_custom_graph(sibling, "prior-model")
     original = sibling.read_bytes()
-    live.parent.parent.mkdir(parents=True)
-    if alias == "directory":
+    if alias == "profile":
+        home.symlink_to(tmp_path / "sibling", target_is_directory=True)
+    elif alias == "directory":
+        live.parent.parent.mkdir(parents=True)
         live.parent.symlink_to(sibling.parent, target_is_directory=True)
     else:
-        live.parent.mkdir()
+        live.parent.mkdir(parents=True)
         if alias == "db-symlink":
             live.symlink_to(sibling)
         elif alias == "db-hardlink":

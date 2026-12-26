@@ -88,7 +88,29 @@ worker or private-call safeguards here; reevaluate them separately under
 [#270](https://github.com/magnus919/hermes-cashew/issues/270) and
 [#268](https://github.com/magnus919/hermes-cashew/issues/268).
 
-## Running the diagnostic
+## Reproducing the comparison
+
+The scratch commit and exact archive in the provenance table are not published
+upstream. To rebuild the same tree from public inputs, use a disposable
+Cashew clone. Verify both parents and the resulting tree before running any
+of the archive's Python code:
+
+```bash
+git clone https://github.com/rajkripal/cashew.git "$UPSTREAM_SCRATCH"
+git -C "$UPSTREAM_SCRATCH" fetch origin refs/pull/137/head
+canonical=1bb7ae6549a9814e58c866ca18f70d760e9bf493
+repair=cb940f34c15460b87831748b2e702334c1c5fbd0
+tree=$(git -C "$UPSTREAM_SCRATCH" merge-tree --write-tree "$canonical" "$repair")
+test "$tree" = 1567eb07690098d6eb19aba08afda88870fd7c2c || exit 1
+candidate=$(git -C "$UPSTREAM_SCRATCH" commit-tree "$tree" \
+  -p "$canonical" -p "$repair" -m 'Scratch Cashew qualification')
+git -C "$UPSTREAM_SCRATCH" archive --format=tar --prefix=cashew-task6/ \
+  "$candidate" | gzip -n -9 > "$SCRATCH_ARCHIVE"
+```
+
+The new local commit and compressed archive digests will differ from the
+historical artifact. Use the new commit and its archive digest as the checker
+arguments; do not label that archive with the historical commit or digest.
 
 Run the existing [archive checker](upstream-compatibility.md#candidate-evaluation)
 on both references, with separate disposable scratch roots. For each whose
@@ -100,8 +122,13 @@ uv run --frozen --extra dev python integration/check_sleep_candidate.py \
   --plugin-root "$CHECKER_GENERATED_PLUGIN_ROOT"
 ```
 
-This probe intentionally exits nonzero for either historical source above. It
-checks gates for a future candidate, not a claim that the current pin already
-exhibits the new behavior. It opens new disposable SQLite brains and uses
-deterministic embedding/model callbacks. It does not install code, open real
-profiles, fetch weights, or run the Hermes scheduler.
+This probe intentionally exits nonzero for either historical source above.
+It records the hashes of the modules loaded from the requested root. Its
+`checks` exercise only the listed synthetic outcomes, including the adapter's
+actual no-worker path with a configured model. `historical_diagnostics`
+record direct upstream behavior when bypassing the adapter or toggling the
+legacy process environment. They do not control exit status, and cannot
+qualify a corrected caller-scoped access path or replace real-host release
+gates. The probe opens new disposable SQLite brains and uses deterministic
+embedding/model callbacks. It does not install code, open real profiles,
+fetch weights, or run the Hermes scheduler.

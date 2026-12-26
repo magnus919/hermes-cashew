@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib
+import importlib.util
 import inspect
 import json
 import os
@@ -142,6 +145,17 @@ def _vector_state(path: Path, node_id: str) -> dict[str, str]:
                 else "unexpected"
             )
     return states
+
+
+def _kept_fact_without_worker(
+    outcome: dict[str, Any], live: list[tuple[Any, ...]], states: dict[str, str]
+) -> bool:
+    return (
+        outcome.get("dedup_components") == 1
+        and outcome.get("dedup_llm_merges") == 0
+        and live == [("new", NEW)]
+        and states == {"embeddings": "original", "vec_embeddings": "original"}
+    )
 
 
 def _check_graph(
@@ -351,6 +365,7 @@ def _check_worker_boundaries(
     brain: Callable[[str], Path],
     cycle: Callable[..., dict[str, Any]],
     record: Callable[..., None],
+    diagnose: Callable[..., None],
     sleep: Any,
     embedding_service: Any,
 ) -> None:
@@ -374,24 +389,45 @@ def _check_worker_boundaries(
         status=outcome.get("status"),
     )
     if "auto_embed" in inspect.signature(sleep.run_sleep_cycle).parameters:
+        configured_model = brain("adapter-no-worker-configured-model")
+        _pair(configured_model)
+        calls = []
+        with patch.object(
+            embedding_service,
+            "LocalBackend",
+            side_effect=RuntimeError("no local backend allowed"),
+        ) as local:
+            configured_outcome = cycle(
+                configured_model, model_fn=lambda prompt: calls.append(prompt) or MERGED
+            )
+        configured_live = _live_pair(configured_model)
+        configured_states = _vector_state(configured_model, "new")
+        record(
+            "adapter_no_worker_configured_model",
+            local.call_count == 0
+            and not calls
+            and _kept_fact_without_worker(
+                configured_outcome, configured_live, configured_states
+            ),
+            local_constructor_calls=local.call_count,
+            model_calls=len(calls),
+            components=configured_outcome.get("dedup_components"),
+            merges=configured_outcome.get("dedup_llm_merges"),
+            live=configured_live,
+            embeddings=configured_states,
+        )
         safe = brain("no-worker-no-model")
         _pair(safe)
-        with (
-            patch.object(
-                embedding_service,
-                "LocalBackend",
-                side_effect=RuntimeError("no local backend allowed"),
-            ) as local,
-            patch(
-                "plugins.memory.cashew.sleep_adapter._upstream_run_sleep_cycle",
-                side_effect=lambda **kwargs: sleep.run_sleep_cycle(
-                    auto_embed=False, **kwargs
-                ),
-            ),
-        ):
-            safe_outcome = cycle(safe)
-        record(
-            "no_worker_no_model_opt_out",
+        with patch.object(
+            embedding_service,
+            "LocalBackend",
+            side_effect=RuntimeError("no local backend allowed"),
+        ) as local:
+            safe_outcome = sleep.run_sleep_cycle(
+                db_path=str(safe), auto_embed=False, journal_policy="preserve"
+            )
+        diagnose(
+            "upstream_no_worker_no_model_opt_out",
             local.call_count == 0
             and safe_outcome.get("status") in {"completed", "partial"}
             and set(_vector_state(safe, "new").values()) == {"original"},
@@ -407,13 +443,23 @@ def _check_worker_boundaries(
             journal_policy="preserve",
         )
         states = _vector_state(no_worker, "new")
-        record(
-            "no_worker_no_stale_vectors",
-            outcome.get("dedup_llm_merges", 0) == 0
-            or set(states.values()) <= {"missing", "fresh"},
+        live = _live_pair(no_worker)
+        diagnose(
+            "upstream_no_worker_no_stale_vectors",
+            _kept_fact_without_worker(outcome, live, states),
+            components=outcome.get("dedup_components"),
             merges=outcome.get("dedup_llm_merges"),
+            live=live,
             embeddings=states,
         )
+
+
+def _live_pair(path: Path) -> list[tuple[Any, ...]]:
+    return _rows(
+        path,
+        "SELECT id, content FROM thought_nodes "
+        "WHERE id IN ('old','new') AND decayed=0 ORDER BY id",
+    )
 
 
 def _check_model_cap(
@@ -453,9 +499,9 @@ def _check_model_cap(
     )
 
 
-def _check_no_touch(
+def _diagnose_legacy_no_touch(
     brain: Callable[[str], Path],
-    record: Callable[..., None],
+    diagnose: Callable[..., None],
     session: Any,
 ) -> None:
     user = brain("user")
@@ -472,8 +518,8 @@ def _check_no_touch(
         session._update_access_tracking(str(user), ["old"])
     user_after = _rows(user, access_query)
     automated_after = _rows(automated, access_query)
-    record(
-        "profile_scoped_access",
+    diagnose(
+        "legacy_process_global_access",
         user_before == [(1,)] and user_after == [(2,)] and automated_after == [(0,)],
         user_before=user_before,
         user_after=user_after,
@@ -481,7 +527,7 @@ def _check_no_touch(
     )
 
 
-def qualify(root: Path) -> dict[str, Any]:
+def qualify(root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     from plugins.memory.cashew import sleep_adapter
     from plugins.memory.cashew._vendor.core import (
         db,
@@ -504,23 +550,67 @@ def qualify(root: Path) -> dict[str, Any]:
         )
 
     checks: dict[str, Any] = {}
+    diagnostics: dict[str, Any] = {}
 
     def record(name: str, passed: bool, **detail: Any) -> None:
         checks[name] = {"pass": passed, **detail}
 
+    def diagnose(name: str, expected_safe: bool, **detail: Any) -> None:
+        diagnostics[name] = {"safe_in_this_fixture": expected_safe, **detail}
+
     _check_graph(brain, cycle, record, sleep, decay_audit)
     _check_merges(brain, cycle, record)
-    _check_worker_boundaries(brain, cycle, record, sleep, embedding_service)
+    _check_worker_boundaries(brain, cycle, record, diagnose, sleep, embedding_service)
     _check_model_cap(brain, cycle, record)
-    _check_no_touch(brain, record, session)
-    return checks
+    _diagnose_legacy_no_touch(brain, diagnose, session)
+    return checks, diagnostics
+
+
+def _probe_provenance(root: Path) -> dict[str, Any]:
+    name = "plugins.memory.cashew"
+    implementation = root / "plugins" / "memory" / "cashew"
+    entry = implementation / "__init__.py"
+    if not entry.is_file() or not entry.resolve().is_relative_to(root):
+        raise ValueError("no Cashew implementation in requested plugin root")
+    spec = importlib.util.find_spec(name)
+    if (
+        spec is None
+        or spec.origin is None
+        or Path(spec.origin).resolve() != entry.resolve()
+    ):
+        raise ValueError("Python resolved Cashew outside the requested plugin root")
+    modules = {
+        name: "__init__.py",
+        f"{name}.sleep_adapter": "sleep_adapter.py",
+        f"{name}._vendor.core.db": "_vendor/core/db.py",
+        f"{name}._vendor.core.decay_audit": "_vendor/core/decay_audit.py",
+        f"{name}._vendor.core.embedding_service": "_vendor/core/embedding_service.py",
+        f"{name}._vendor.core.session": "_vendor/core/session.py",
+        f"{name}._vendor.core.sleep": "_vendor/core/sleep.py",
+    }
+    hashes = {}
+    for module_name, relative in modules.items():
+        found = Path(importlib.import_module(module_name).__file__).resolve()
+        if found != (implementation / relative).resolve() or not found.is_relative_to(
+            root
+        ):
+            raise ValueError(f"{module_name} loaded outside the requested plugin root")
+        hashes[relative] = hashlib.sha256(found.read_bytes()).hexdigest()
+    manifest = implementation / "_vendor" / "provenance.json"
+    return {
+        "files_sha256": hashes,
+        "manifest_commit": json.loads(manifest.read_bytes()).get("commit")
+        if manifest.is_file()
+        else None,
+    }
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plugin-root", type=Path, required=True)
     args = parser.parse_args()
-    sys.path.insert(0, str(args.plugin_root.resolve(strict=True)))
+    root = args.plugin_root.resolve()
+    sys.path.insert(0, str(root))
     with TemporaryDirectory(prefix="cashew-sleep-probe-") as tmp:
         original_cwd = Path.cwd()
         try:
@@ -534,10 +624,24 @@ def main() -> int:
                     HF_DATASETS_OFFLINE="1",
                     PATH=os.defpath,
                 )
-                checks = qualify(Path(tmp))
+                try:
+                    provenance = _probe_provenance(root)
+                except (ImportError, OSError, ValueError) as exc:
+                    parser.error(str(exc))
+                checks, diagnostics = qualify(Path(tmp))
         finally:
             os.chdir(original_cwd)
-    print(json.dumps(checks, indent=2, sort_keys=True))
+    print(
+        json.dumps(
+            {
+                "provenance": provenance,
+                "checks": checks,
+                "historical_diagnostics": diagnostics,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
     return int(not all(item["pass"] for item in checks.values()))
 
 

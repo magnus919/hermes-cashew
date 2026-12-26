@@ -222,10 +222,12 @@ def test_later_session_preserves_peer_cron_only_when_bootstrap_is_contended(
                 )
 
             with monkeypatch.context() as patch:
-                patch.setattr(provider_module, "admit_operation", reject_admission)
+                patch.setattr(
+                    provider_module.storage, "admit_operation", reject_admission
+                )
                 second.initialize("second", hermes_home=str(tmp_path))
         else:
-            admit = provider_module.admit_operation
+            admit = provider_module.storage.admit_operation
 
             def admit_without_wait(**kwargs):
                 return admit(**{**kwargs, "deadline": 0.0})
@@ -234,7 +236,9 @@ def test_later_session_preserves_peer_cron_only_when_bootstrap_is_contended(
                 monkeypatch.context() as patch,
                 try_maintenance_lock(first._db_path) as lock,
             ):
-                patch.setattr(provider_module, "admit_operation", admit_without_wait)
+                patch.setattr(
+                    provider_module.storage, "admit_operation", admit_without_wait
+                )
                 assert lock is not None
                 second.initialize("second", hermes_home=str(tmp_path))
 

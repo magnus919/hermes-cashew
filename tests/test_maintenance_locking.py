@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from plugins.memory.cashew import CashewMemoryProvider, locking
+from plugins.memory.cashew import CashewMemoryProvider, locking, storage
 from plugins.memory.cashew.locking import (
     MaintenanceLockAcquisitionError,
     lock_path_for_db,
@@ -205,16 +205,12 @@ def test_initialize_is_keyword_only_when_lock_inspection_needs_no_migration(
         "_bind_upstream_embedding",
         lambda *_, **__: _VerifiedSupervisor(),
     )
-    monkeypatch.setattr(CashewMemoryProvider, "_ensure_db_schema", lambda *_: None)
+    monkeypatch.setattr(storage, "ensure_db_schema", lambda *_: None)
+    monkeypatch.setattr(storage, "embedding_dimensions", lambda *_: (set(), None))
+    monkeypatch.setattr(storage, "_active_embedding_models", lambda *_: set())
     monkeypatch.setattr(
-        CashewMemoryProvider, "_embedding_dimensions", lambda *_: (set(), None)
-    )
-    monkeypatch.setattr(
-        CashewMemoryProvider, "_active_embedding_models", lambda *_: set()
-    )
-    monkeypatch.setattr(
-        CashewMemoryProvider,
-        "_repair_embedding_dimension_locked",
+        storage,
+        "repair_embedding_dimension",
         lambda *_: pytest.fail("migration must not run without the maintenance lock"),
     )
     monkeypatch.setattr(cashew_module, "ContextRetriever", lambda **_: object())
@@ -259,13 +255,9 @@ def test_initialize_is_keyword_only_when_acquisition_failure_hides_required_migr
         "_bind_upstream_embedding",
         lambda *_, **__: _VerifiedSupervisor(),
     )
-    monkeypatch.setattr(CashewMemoryProvider, "_ensure_db_schema", lambda *_: None)
-    monkeypatch.setattr(
-        CashewMemoryProvider, "_embedding_dimensions", lambda *_: ({384}, 384)
-    )
-    monkeypatch.setattr(
-        CashewMemoryProvider, "_active_embedding_models", lambda *_: {"old/model"}
-    )
+    monkeypatch.setattr(storage, "ensure_db_schema", lambda *_: None)
+    monkeypatch.setattr(storage, "embedding_dimensions", lambda *_: ({384}, 384))
+    monkeypatch.setattr(storage, "_active_embedding_models", lambda *_: {"old/model"})
     monkeypatch.setattr(core.embedding_service, "resolve_embedding_dim", lambda _: 1024)
     monkeypatch.setattr(cashew_module, "ContextRetriever", lambda **_: object())
     monkeypatch.setattr(CashewMemoryProvider, "_build_model_fn", lambda _: None)
@@ -305,7 +297,7 @@ def test_initialize_respects_held_aged_lock_without_removing_it(
     os.utime(lock_path, (old, old))
     migration_called = False
 
-    def migration_locked(_self: CashewMemoryProvider, _db_path: Path) -> None:
+    def migration_locked(_db_path: Path, _model: str, _dim: int | None) -> None:
         nonlocal migration_called
         migration_called = True
 
@@ -314,10 +306,8 @@ def test_initialize_respects_held_aged_lock_without_removing_it(
         "_bind_upstream_embedding",
         lambda *_, **__: _VerifiedSupervisor(),
     )
-    monkeypatch.setattr(CashewMemoryProvider, "_ensure_db_schema", lambda *_: None)
-    monkeypatch.setattr(
-        CashewMemoryProvider, "_repair_embedding_dimension_locked", migration_locked
-    )
+    monkeypatch.setattr(storage, "ensure_db_schema", lambda *_: None)
+    monkeypatch.setattr(storage, "repair_embedding_dimension", migration_locked)
     monkeypatch.setattr(cashew_module, "ContextRetriever", lambda **_: object())
     monkeypatch.setattr(CashewMemoryProvider, "_build_model_fn", lambda _: None)
     monkeypatch.setattr(CashewMemoryProvider, "_start_sync_worker", lambda _: None)

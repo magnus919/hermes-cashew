@@ -30,8 +30,6 @@ from .embedding_process import (
     EmbeddingFailure,
     EmbeddingSupervisor,
     EmbeddingUnavailable,
-    NoInProcessEmbeddingBackend,
-    ProcessEmbeddingBackend,
     embedding_caller_wait,
 )
 from .error_tracking import (
@@ -299,8 +297,7 @@ def _bind_upstream_embedding(
     cannot alter the active profile's upstream globals.
     """
     try:
-        from ._vendor.core import config as _config
-        from ._vendor.core import embedding_service as _service
+        from ._vendor.core import config, embedding_service  # noqa: F401
     except ImportError:
         logger.warning(
             "bundled Cashew runtime unavailable; cannot patch embedding model"
@@ -344,37 +341,17 @@ def _bind_upstream_embedding(
                 deadline=1.5,
             ):
                 _persist_cache_identity(cache_path, model=model_name, embedding_dim=dim)
-        cache = _GenerationBoundEmbeddingCache(
-            raw_cache,
-            path=cache_path,
-            model=model_name,
-            embedding_dim=dim,
+        _embedding_compat.publish_embedding_binding(
             supervisor=supervisor,
-            generation=getattr(supervisor, "generation", None),
-        )
-        raw_service = _service.EmbeddingService(
-            model=model_name,
-            cache=cache,
-            daemon=ProcessEmbeddingBackend(supervisor),
-            local=NoInProcessEmbeddingBackend(dim),
-        )
-        service = _GenerationBoundEmbeddingService(
-            raw_service,
-            supervisor,
+            raw_cache=raw_cache,
             cache_path=cache_path,
             model=model_name,
             dimension=dim,
+            expected_dimension=expected_dim,
         )
     except Exception:
         supervisor.close()
         raise
-    # Publish the process-global upstream selection only after ownership,
-    # dimension discovery, and cache setup all succeed. A rejected second
-    # provider must not disturb the active owner's model or service.
-    _config.config.embedding_model = model_name
-    if expected_dim == 0:
-        _service._KNOWN_DIMS[model_name] = dim
-    _service._default_service = service
     logger.info(
         "configured upstream embedding: model=%s dim=%d device=%s",
         model_name,

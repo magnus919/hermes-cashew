@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+import plugins.memory.cashew as cashew_module
 from plugins.memory.cashew import embedding_process
 from plugins.memory.cashew.embedding_process import (
     EmbeddingFailure,
@@ -103,6 +104,60 @@ def test_production_worker_returns_validated_float32_vectors(
     finally:
         supervisor.close()
     assert supervisor._process is None
+
+
+def test_bundled_binding_publishes_only_after_cache_setup(
+    tmp_path: Path, child_python: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from plugins.memory.cashew._vendor.core import config, embedding_service
+
+    model = "test/negotiated-embedding-model"
+    active_service = object()
+    monkeypatch.setattr(config.config, "embedding_model", "previous/model")
+    monkeypatch.setattr(embedding_service, "_default_service", active_service)
+    monkeypatch.setattr(
+        embedding_service, "_KNOWN_DIMS", dict(embedding_service._KNOWN_DIMS)
+    )
+    cache_path = tmp_path / "profile-a" / "cache.db"
+
+    def fail_cache(path: Path) -> None:
+        assert path == cache_path
+        raise OSError("offline cache open failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cashew_module, "_open_profile_embedding_cache", fail_cache)
+        with pytest.raises(OSError, match="offline cache open failure"):
+            cashew_module._bind_upstream_embedding(model, "mps", cache_path=cache_path)
+    assert config.get_embedding_model() == "previous/model"
+    assert embedding_service.get_default_service() is active_service
+    assert model not in embedding_service._KNOWN_DIMS
+    assert not cache_path.exists()
+
+    supervisor = cashew_module._bind_upstream_embedding(
+        model, "mps", cache_path=cache_path
+    )
+    assert supervisor is not None
+    try:
+        assert supervisor.effective_device == "cpu"
+        assert config.get_embedding_model() == model
+        assert embedding_service.resolve_embedding_dim() == 4
+        service = embedding_service.get_default_service()
+        assert isinstance(service, cashew_module._GenerationBoundEmbeddingService)
+        assert service._service.cache.path == str(cache_path)
+        assert embedding_service.embed("profile marker") == [14.0, 2.0, 3.0, 4.0]
+        with pytest.raises(EmbeddingUnavailable) as rejected:
+            cashew_module._bind_upstream_embedding(
+                "test/other-model", cache_path=tmp_path / "profile-b" / "cache.db"
+            )
+        assert rejected.value.reason is EmbeddingFailure.OWNED
+        assert embedding_service.get_default_service() is service
+    finally:
+        supervisor.close()
+
+    for text in ("profile marker", "", "other marker"):
+        with pytest.raises(EmbeddingUnavailable) as closed:
+            embedding_service.embed(text)
+        assert closed.value.reason is EmbeddingFailure.CLOSED
 
 
 def test_oversize_batch_does_not_poison_healthy_worker(

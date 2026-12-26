@@ -2,9 +2,7 @@
 
 The provider owns profile lifecycle and admission.  This module owns the
 small amount of adapter code needed to present a profile-scoped embedding
-service and cache to the pinned upstream Cashew release.  The three upstream
-global assignments remain deliberately visible in the provider's binding
-call; they can be removed only after the upstream replacement gate in #193.
+service and cache to the pinned upstream Cashew release.
 """
 
 from __future__ import annotations
@@ -24,6 +22,7 @@ __all__ = [
     "NoopEmbeddingCache",
     "GenerationBoundEmbeddingCache",
     "GenerationBoundEmbeddingService",
+    "publish_embedding_binding",
 ]
 
 
@@ -40,13 +39,56 @@ UPSTREAM_KNOWN_DIMS: dict[str, int] = {
 }
 
 # These are the only private compatibility seams retained by the adapter for
-# cashew-brain at the pinned composite source. See the provider binding call for
-# the publication ordering and #193 for the upstream replacement gate.
+# cashew-brain at the pinned composite source. See docs/upstream-compatibility.md
+# for their readers and removal criteria.
 UPSTREAM_COMPATIBILITY_SHIMS = (
     "core.config.config.embedding_model",
     "core.embedding_service._default_service",
     "core.embedding_service._KNOWN_DIMS[model]",
 )
+
+
+def publish_embedding_binding(
+    *,
+    supervisor: EmbeddingSupervisor,
+    raw_cache: Any,
+    cache_path: pathlib.Path,
+    model: str,
+    dimension: int,
+    expected_dimension: int,
+) -> None:
+    """Publish a binding after worker handshake and profile cache setup."""
+    from ._vendor.core import config as _config
+    from ._vendor.core import embedding_service as _service
+    from .embedding_process import NoInProcessEmbeddingBackend, ProcessEmbeddingBackend
+
+    cache = GenerationBoundEmbeddingCache(
+        raw_cache,
+        path=cache_path,
+        model=model,
+        embedding_dim=dimension,
+        supervisor=supervisor,
+        generation=getattr(supervisor, "generation", None),
+    )
+    service = GenerationBoundEmbeddingService(
+        _service.EmbeddingService(
+            model=model,
+            cache=cache,
+            daemon=ProcessEmbeddingBackend(supervisor),
+            local=NoInProcessEmbeddingBackend(dimension),
+        ),
+        supervisor,
+        cache_path=cache_path,
+        model=model,
+        dimension=dimension,
+    )
+    # Ownership already excludes other publishers. Never reset the singleton
+    # on close: upstream would lazily replace it with a local encoder.
+    with supervisor.serve_generation():
+        _config.config.embedding_model = model
+        if expected_dimension == 0:
+            _service._KNOWN_DIMS[model] = dimension
+        _service._default_service = service
 
 
 class NoopEmbeddingCache:

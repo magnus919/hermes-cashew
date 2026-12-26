@@ -9,6 +9,7 @@ worker.  The selected upstream commit is the implementation under test.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 import pathlib
 import sqlite3
@@ -115,6 +116,13 @@ def run_sleep_cycle(
                 )
 
                 upstream_fn = default_upstream_sleep
+            # The installed pin has no auto_embed parameter. Newer engines
+            # default to loading a local encoder when no profile worker is sent.
+            embedding_policy = (
+                {"auto_embed": False}
+                if "auto_embed" in inspect.signature(upstream_fn).parameters
+                else {}
+            )
             return cast(
                 dict[str, Any],
                 upstream_fn(
@@ -130,6 +138,7 @@ def run_sleep_cycle(
                     journal_policy="preserve",
                     orphan_limit=orphan_limit,
                     orphan_batch_size=orphan_batch_size,
+                    **embedding_policy,
                 ),
             )
     except MaintenanceLockAcquisitionError:

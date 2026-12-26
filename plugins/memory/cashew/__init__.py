@@ -76,6 +76,7 @@ from .config import (
 from .cron_reconcile import (
     CRON_JOB_NAME,
     CRON_SCRIPT_NAME,
+    has_script_ownership_conflict,
     installation_marker,
     owns_job,
     profile_cron_lock,
@@ -896,12 +897,14 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                                 fallback="keyword",
                                 cron=cron_state,
                             )
-                        elif cron_state in {"unavailable", "failed"}:
+                        elif cron_state in {"unavailable", "failed", "conflict"}:
                             self._set_health_locked(
                                 "degraded",
-                                "cron_unavailable"
-                                if cron_state == "unavailable"
-                                else "cron_registration_failed",
+                                {
+                                    "unavailable": "cron_unavailable",
+                                    "failed": "cron_registration_failed",
+                                    "conflict": "cron_ownership_conflict",
+                                }[cron_state],
                                 cron=cron_state,
                             )
                         elif (
@@ -1042,6 +1045,14 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                     for job in list_jobs(include_disabled=True)
                     if isinstance(job, dict)
                 ]
+                if has_script_ownership_conflict(existing, script_dest, profile_id):
+                    self._sleep_cron_job_id = None
+                    with self._sync_state_lock:
+                        self._health_cron = "conflict"
+                    logger.warning(
+                        "sleep: cron ownership conflict; existing jobs and script left unchanged"
+                    )
+                    return
                 owned = [job for job in existing if owns_job(job, profile_id)]
                 if not enabled:
                     for job in owned:
@@ -1115,25 +1126,47 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
         """Remove a stale sleep job when this profile's identity is unresolved."""
         if self._hermes_home is None:
             return
+        cron_state = "disabled"
         try:
             from cron.jobs import list_jobs, remove_job, use_cron_store
 
             home = self._hermes_home
             profile_id = profile_identity(home)
+            script_dest = home / "scripts" / CRON_SCRIPT_NAME
             with profile_cron_lock(home), use_cron_store(home):
-                for job in list_jobs(include_disabled=True):
-                    if isinstance(job, dict) and owns_job(job, profile_id):
+                existing = [
+                    job
+                    for job in list_jobs(include_disabled=True)
+                    if isinstance(job, dict)
+                ]
+                if has_script_ownership_conflict(existing, script_dest, profile_id):
+                    cron_state = "conflict"
+                    logger.warning(
+                        "sleep: cron ownership conflict; unowned jobs and script left unchanged; "
+                        "stop scheduling until the conflict is resolved"
+                    )
+                for job in existing:
+                    if owns_job(job, profile_id):
                         job_id = job.get("id")
-                        if isinstance(job_id, str):
-                            remove_job(job_id)
+                        if (
+                            not isinstance(job_id, str)
+                            or not job_id
+                            or sum(other.get("id") == job_id for other in existing) != 1
+                            or not remove_job(job_id)
+                        ):
+                            cron_state = "failed"
+                            logger.warning(
+                                "sleep: could not confirm owned cron suspension"
+                            )
         except ImportError:
-            pass
+            cron_state = "unavailable"
         except Exception:
+            cron_state = "failed"
             logger.warning("sleep: failed to suspend unresolved identity cron")
         finally:
             self._sleep_cron_job_id = None
             with self._sync_state_lock:
-                self._health_cron = "disabled"
+                self._health_cron = cron_state
 
     # LLM integration via auxiliary.memory convention
     # ------------------------------------------------------------------

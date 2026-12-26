@@ -1280,14 +1280,27 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
         """Remove a stale sleep job when this profile's identity is unresolved."""
         if self._hermes_home is None:
             return
+        cron_state = "disabled"
         try:
             from cron.jobs import list_jobs, remove_job, use_cron_store
 
             home = self._hermes_home
             profile_id = profile_identity(home)
+            script_dest = home / "scripts" / CRON_SCRIPT_NAME
             with profile_cron_lock(home), use_cron_store(home):
-                for job in list_jobs(include_disabled=True):
-                    if isinstance(job, dict) and owns_job(job, profile_id):
+                existing = [
+                    job
+                    for job in list_jobs(include_disabled=True)
+                    if isinstance(job, dict)
+                ]
+                if has_unowned_script_reference(existing, script_dest, profile_id):
+                    cron_state = "conflict"
+                    logger.warning(
+                        "sleep: cron ownership conflict; existing jobs and script left unchanged"
+                    )
+                    return
+                for job in existing:
+                    if owns_job(job, profile_id):
                         job_id = job.get("id")
                         if isinstance(job_id, str):
                             remove_job(job_id)
@@ -1298,7 +1311,7 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
         finally:
             self._sleep_cron_job_id = None
             with self._sync_state_lock:
-                self._health_cron = "disabled"
+                self._health_cron = cron_state
 
     # LLM integration via auxiliary.memory convention
     # ------------------------------------------------------------------

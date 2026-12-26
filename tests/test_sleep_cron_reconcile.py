@@ -109,8 +109,12 @@ def _owned_job(home: Path, job_id: str, schedule: str) -> dict:
         ("~/scripts/alias.py", True, False, "reconcile"),
         ("./~another-user/unknown-alias.py", False, True, "register"),
         ("alias.py", False, False, "register"),
+        ("unreadable.py", True, True, "register"),
         ("monitor", True, True, "reconcile"),
+        ("monitor-whitespace", True, False, "reconcile"),
+        ("monitor-whitespace", True, False, "register"),
         (CRON_SCRIPT_NAME, True, False, "disable"),
+        (CRON_SCRIPT_NAME, True, False, "suspend"),
     ],
 )
 def test_unowned_script_reference_blocks_cron_changes(
@@ -120,14 +124,26 @@ def test_unowned_script_reference_blocks_cron_changes(
     script.parent.mkdir()
     script.write_bytes(b"# unchanged prior v0.10.3 script\n")
     (script.parent / "alias.py").symlink_to(script.name)
+    if reference == "unreadable.py":
+        resolve = Path.resolve
+
+        def resolve_unless_unreadable(path, *args, **kwargs):
+            if path.name == reference:
+                raise PermissionError(path)
+            return resolve(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "resolve", resolve_unless_unreadable)
     unowned = _owned_job(tmp_path, "legacy", "every 17h")
     unowned.update(
         prompt="hermes-cashew sleep cycle",
         script=str(script) if reference == "absolute" else reference,
         enabled=enabled,
     )
-    if reference == "monitor":
-        unowned.update(script=None, monitor_script="./cashew-sleep-cycle.py")
+    if reference in {"monitor", "monitor-whitespace"}:
+        value = f"./{CRON_SCRIPT_NAME}"
+        if reference == "monitor-whitespace":
+            value = f" \t{value} \n"
+        unowned.update(script=None, monitor_script=value)
     jobs = [unowned]
     if mixed:
         jobs.extend(_owned_job(tmp_path, f"owned-{n}", "every 12h") for n in range(2))
@@ -137,7 +153,9 @@ def test_unowned_script_reference_blocks_cron_changes(
     baseline = script.stat().st_ino
 
     if entrypoint == "reconcile":
-        result = reconcile_existing_sleep_cron(tmp_path)
+        result = reconcile_existing_sleep_cron(
+            tmp_path, implementation=Path(__file__).parents[1] / "plugins/memory/cashew"
+        )
         assert result == {
             "status": "failed",
             "reason": "cron_ownership_conflict",
@@ -145,6 +163,10 @@ def test_unowned_script_reference_blocks_cron_changes(
             "script_updated": False,
             "jobs_removed": 0,
         }
+    elif entrypoint == "suspend":
+        provider._suspend_sleep_cron()
+        assert provider._health_cron == "conflict"
+        assert provider._sleep_cron_job_id is None
     else:
         provider._register_sleep_cron()
         assert provider._health_cron == "conflict"
@@ -156,6 +178,34 @@ def test_unowned_script_reference_blocks_cron_changes(
     assert sys.modules["cron.jobs"].list_calls == [True]
     assert script.read_bytes() == b"# unchanged prior v0.10.3 script\n"
     assert script.stat().st_ino == baseline
+
+
+@pytest.mark.parametrize("entrypoint", ["register", "reconcile"])
+def test_missing_script_with_unowned_case_alias_is_not_created(
+    tmp_path, monkeypatch, entrypoint
+):
+    script = tmp_path / "scripts" / CRON_SCRIPT_NAME
+    script.parent.mkdir()
+    unowned = _owned_job(tmp_path, "unowned-alias", "every 17h")
+    unowned.update(prompt="user job", script=CRON_SCRIPT_NAME.upper())
+    jobs = [unowned]
+    if entrypoint == "reconcile":
+        jobs.append(_owned_job(tmp_path, "owned", "every 12h"))
+    before = [dict(job) for job in jobs]
+    removed, created, updated, _stores = _install_fake_cron(monkeypatch, jobs)
+    provider = _provider(tmp_path)
+
+    if entrypoint == "register":
+        provider._register_sleep_cron()
+        assert provider._health_cron == "conflict"
+    else:
+        result = reconcile_existing_sleep_cron(tmp_path)
+        assert result["status"] == "failed"
+        assert result["reason"] == "cron_ownership_conflict"
+
+    assert jobs == before
+    assert not (removed or created or updated)
+    assert not script.exists()
 
 
 def test_same_name_with_other_script_is_not_a_conflict(tmp_path, monkeypatch):

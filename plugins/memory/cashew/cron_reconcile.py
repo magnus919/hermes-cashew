@@ -144,12 +144,17 @@ def has_unowned_script_reference(
     """Check the generated script's references without changing job ownership."""
     script_dir = script_dest.parent.resolve()
     target = script_dest.resolve()
+    folded_target = str(target).casefold()
     for job in jobs:
         if owns_job(job, profile_id):
             continue
         for field in ("script", "monitor_script"):
             script = job.get(field)
-            if not isinstance(script, str) or not script:
+            if not isinstance(script, str):
+                continue
+            if field == "monitor_script":
+                script = script.strip()
+            if not script or "\x00" in script:
                 continue
             try:
                 raw = pathlib.Path(script)
@@ -157,13 +162,22 @@ def has_unowned_script_reference(
                 # assume its current user home matches that scheduler's.
                 if raw.parts and raw.parts[0].startswith("~"):
                     return True
-                reference = (script_dir / raw).resolve()
-                if reference == target:
+                path = script_dir / raw
+                try:
+                    reference = path.resolve(strict=True)
+                except (FileNotFoundError, NotADirectoryError):
+                    reference = path.resolve()
+                # On a case-insensitive filesystem the reference can become
+                # an alias once the destination is created. samefile needs
+                # existing files, so treat case variants conservatively.
+                if str(reference).casefold() == folded_target:
                     return True
                 if reference.is_relative_to(script_dir) and reference.samefile(target):
                     return True
-            except (OSError, RuntimeError, ValueError):
+            except (FileNotFoundError, NotADirectoryError, ValueError):
                 continue
+            except (OSError, RuntimeError):
+                return True
     return False
 
 

@@ -139,7 +139,14 @@ hermes memory setup
 
 ### Update and rollback
 
-Update through Hermes:
+Before updating a profile with an older or unmarked Cashew sleep job, follow
+the [legacy cron migration procedure](docs/cron-upgrade.md#migrate-an-unmarked-sleep-job).
+It starts with stopping the scheduler and verifying a backup. Resolve any
+ownership conflict before restarting the gateway. Do not assume that the
+update will adopt or pause the old job.
+
+For a tracked install without a legacy job or ownership conflict, update
+through Hermes and then restart:
 
 ```bash
 hermes plugins update cashew
@@ -156,10 +163,11 @@ Cashew:
 python -m plugins.memory.cashew.cron_reconcile --hermes-home "$HERMES_HOME"
 ```
 
-This refreshes only the profile-owned `cashew-sleep-cycle` job and its script,
-leaves unrelated jobs and other profiles untouched, and is a no-op when the
-profile has no Cashew-owned job. Existing pre-upgrade scripts also reconcile
-themselves and skip graph writes when Cashew is inactive on their next tick.
+This refreshes only the profile-owned `cashew-sleep-cycle` job and its private
+script. If there is no owned job and no ownership conflict, it does nothing.
+If it reports a conflict, leave the scheduler stopped and resolve the
+unowned or shared script reference before resuming. Do not rely on an older
+script to reconcile or stop itself.
 
 `hermes update` and environment rebuilds retain the engine as part of the plugin;
 there is no separately installed source dependency to restore. A catalog pin may

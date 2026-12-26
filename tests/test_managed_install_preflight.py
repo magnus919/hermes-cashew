@@ -57,7 +57,7 @@ def test_runtime_origins_reject_incomplete_or_ambiguous_evidence(
 
 
 def test_probe_executes_only_with_the_committed_workspace(
-    tmp_path: Path, runner
+    tmp_path: Path, runner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tmp_path = tmp_path.resolve()
     generations = tmp_path / "profile/installs/install-key/environments"
@@ -115,13 +115,15 @@ def test_probe_executes_only_with_the_committed_workspace(
     provider = profile.code / "plugins/memory/cashew"
     provider.mkdir(parents=True)
     (provider / "__init__.py").write_text("class Provider: pass\n")
-    (provider / "cron_reconcile.py").write_text(
+    reconciler = provider / "cron_reconcile.py"
+    reconciler.write_text(
         "CRON_SCRIPT_NAME = 'cashew-sleep-cycle.py'\n"
         "def is_private_script_path(script): return not script.is_symlink()\n"
         "def reconcile_existing_sleep_cron(home): return {'home': str(home)}\n"
     )
     (profile.home / "scripts").mkdir()
-    (profile.home / "scripts" / runner.SLEEP_SCRIPT).touch()
+    script = profile.home / "scripts" / runner.SLEEP_SCRIPT
+    script.write_bytes(b"prior script")
     (workspace / "plugins/memory/__init__.py").write_text(
         "import os, sys\n"
         "from pathlib import Path\n"
@@ -136,6 +138,27 @@ def test_probe_executes_only_with_the_committed_workspace(
     profile.run_managed(cron_probe, "check")
     output = profile.run_managed(cron_probe, "reconcile")
     assert json.loads(output.splitlines()[-1]) == {"home": str(profile.home)}
+    jobs = profile.home / "cron/jobs.json"
+    jobs.parent.mkdir()
+    jobs.write_bytes(b'{"jobs":[]}')
+    contract = reconciler.read_text()
+    for entrypoint in ("is_private_script_path", "reconcile_existing_sleep_cron"):
+        reconciler.write_text(contract.replace(f"def {entrypoint}(", "def missing("))
+        with monkeypatch.context() as patch:
+            patch.setattr(profile, "require_clean_checkout", lambda: None)
+            patch.setattr(
+                profile, "cli", lambda *_: pytest.fail("stock cron edit was called")
+            )
+            patch.setattr(
+                runner,
+                "cron_snapshot",
+                lambda *_: pytest.fail("stock cron read can normalize jobs"),
+            )
+            with pytest.raises(subprocess.CalledProcessError) as error:
+                runner.transition_seeded_cron(profile, {"id": "known"})
+        assert "lacks the guarded cron transition contract" in error.value.output
+        assert jobs.read_bytes() == b'{"jobs":[]}'
+        assert script.read_bytes() == b"prior script"
     other_workspace = generations / "other/workspace"
     other_workspace.parent.mkdir()
     workspace.rename(other_workspace)

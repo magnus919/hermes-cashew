@@ -529,10 +529,10 @@ def cron_snapshot(profile: ManagedProfile) -> dict:
 
 
 def transition_seeded_cron(profile: ManagedProfile, before: dict) -> dict:
-    assert cron_snapshot(profile) == before
     profile.require_clean_checkout()
     probe = HERE / "managed_cron.py"
     profile.run_managed(probe, "check")
+    assert cron_snapshot(profile) == before
     token = hashlib.sha256(str(profile.home).encode("utf-8")).hexdigest()[:16]
     prompt = f"hermes-cashew sleep cycle [{token}]"
     profile.cli("cron", "edit", before["id"], "--prompt", prompt)

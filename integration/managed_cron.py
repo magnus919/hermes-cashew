@@ -28,10 +28,16 @@ def main() -> None:
     assert Path(inspect.getfile(type(provider))).resolve() == expected / "__init__.py"
     module = import_module(f"{type(provider).__module__}.cron_reconcile")
     assert Path(module.__file__).resolve() == expected / "cron_reconcile.py"
+    private_script = getattr(module, "is_private_script_path", None)
+    reconcile = getattr(module, "reconcile_existing_sleep_cron", None)
+    if not callable(private_script) or not callable(reconcile):
+        raise RuntimeError(
+            "installed Cashew lacks the guarded cron transition contract"
+        )
     script = home / "scripts" / module.CRON_SCRIPT_NAME
-    assert script.is_file() and module.is_private_script_path(script)
+    assert script.is_file() and private_script(script)
     if args.phase == "reconcile":
-        print(json.dumps(module.reconcile_existing_sleep_cron(home)))
+        print(json.dumps(reconcile(home)))
 
 
 if __name__ == "__main__":

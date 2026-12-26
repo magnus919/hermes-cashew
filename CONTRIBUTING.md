@@ -64,7 +64,11 @@ ln -sf "$PWD/plugins/memory/cashew" \
        ~/.hermes/hermes-agent/plugins/memory/cashew
 ```
 
-Without the symlink, the entry-point loader fails with `ModuleNotFoundError`. End users who install via `hermes plugins install` are not affected — that path clones to `$HERMES_HOME/plugins/cashew/` and uses directory-based loading, bypassing the entry point entirely.
+The symlink is only for editable development against a running Hermes source
+tree, not for a built wheel on Hermes v1.1.0. The wheel installs as the
+`hermes_cashew` package and uses Hermes' memory-provider entry point. End
+users who install via `hermes plugins install` still use the directory loader
+at `$HERMES_HOME/plugins/cashew/`.
 
 ### Running Tests
 
@@ -100,7 +104,9 @@ graphify path "ModuleA" "ModuleB"
 ```
 
 Key architectural points:
-- **Dual layout**: root `__init__.py` (re-export shim) + `plugins/memory/cashew/__init__.py` (real implementation)
+- **Source and wheel layouts**: root `__init__.py` (directory shim) and
+  `plugins/memory/cashew/` (implementation, installed as `hermes_cashew` in
+  wheels); `hermes_cashew.py` is the source-only editable entry point
 - **PEP 420 namespace packages**: `plugins/` and `plugins/memory/` intentionally have **no** `__init__.py`
 - **Ownership boundary**: Cashew owns graph algorithms and schema management;
   the adapter owns Hermes lifecycle, profile paths, queueing, cron integration,

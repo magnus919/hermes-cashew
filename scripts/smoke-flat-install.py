@@ -140,7 +140,7 @@ def main() -> int:
     jobs = _install_cron_stub()
     module = _load_flat_entrypoint(flat_root)
     provider = module.CashewMemoryProvider()
-    config = sys.modules["_hermes_cashew_impl.config"].CashewConfig
+    config = importlib.import_module(f"{type(provider).__module__}.config").CashewConfig
     provider._hermes_home = hermes_home
     provider._config = config(sleep_cycles=True, sleep_schedule="every 12h")
     provider._embedding_identity_ready = True

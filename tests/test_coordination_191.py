@@ -16,10 +16,9 @@ import pytest
 
 from plugins.memory.cashew import (
     CashewMemoryProvider,
-    _bootstrap_sqlite_profile,
     _GenerationBoundEmbeddingCache,
     _NoopEmbeddingCache,
-    _sqlite_profile_policy,
+    storage,
 )
 from plugins.memory.cashew.admission import (
     OperationAdmissionError,
@@ -81,7 +80,7 @@ def _run_think_process(
     )
     provider._model_fn = lambda _prompt: ""
     if recover:
-        provider._recover_think_claim(Path(db_path))
+        storage.recover_think_claim(Path(db_path))
 
     def opaque_think(**_kwargs):
         with open(calls_path, "a", encoding="utf-8") as stream:
@@ -329,10 +328,10 @@ def test_real_cache_facade_get_compute_put_preserves_per_model_metadata(tmp_path
     cache_path = tmp_path / "shared-cache.db"
     graph_a = tmp_path / "graph-a.db"
     graph_b = tmp_path / "graph-b.db"
-    _bootstrap_sqlite_profile(
+    storage.bootstrap_sqlite_profile(
         graph_a, cache_path, cache_disabled=False, model="model-a", embedding_dim=4
     )
-    _bootstrap_sqlite_profile(
+    storage.bootstrap_sqlite_profile(
         graph_b, cache_path, cache_disabled=False, model="model-b", embedding_dim=5
     )
     raw = EmbeddingCache(str(cache_path))
@@ -665,14 +664,15 @@ def test_affected_profile_that_cannot_be_verified_is_unavailable(tmp_path, monke
     monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 50, 4))
     fake_conn = types.SimpleNamespace(close=lambda: None)
     monkeypatch.setattr(
-        "plugins.memory.cashew.open_readonly_verified", lambda _path: (fake_conn, "wal")
+        "plugins.memory.cashew.locking.open_readonly_verified",
+        lambda _path: (fake_conn, "wal"),
     )
     monkeypatch.setattr(
-        "plugins.memory.cashew.verify_readonly_profile",
+        "plugins.memory.cashew.locking.verify_readonly_profile",
         lambda _conn: (_ for _ in ()).throw(SQLiteWALUnsupportedError("bad profile")),
     )
     with pytest.raises(SQLiteWALUnsupportedError, match="verification failed"):
-        _sqlite_profile_policy(db)
+        storage.sqlite_profile_policy(db)
 
 
 def test_readonly_verifier_rejects_declared_vec_dimension_mismatch(tmp_path):
@@ -743,7 +743,7 @@ def test_affected_provider_rejects_supported_but_malformed_keyword_schema(
         assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
     monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 50, 4))
     with pytest.raises(SQLiteWALUnsupportedError, match="verification failed"):
-        _sqlite_profile_policy(db)
+        storage.sqlite_profile_policy(db)
 
 
 def test_cron_revalidates_identity_after_graph_cache_admission(
@@ -968,14 +968,20 @@ def test_runtime_identity_epoch_is_stable_for_same_identity_and_fences_stale_own
         return instance
 
     first = provider("all-MiniLM-L6-v2")
-    first._write_runtime_identity(db)
+    first._runtime_epoch = storage.write_runtime_identity(
+        db, first._config.embedding_model, 384
+    )
     first_epoch = first._runtime_epoch
     second = provider("all-MiniLM-L6-v2")
-    second._write_runtime_identity(db)
+    second._runtime_epoch = storage.write_runtime_identity(
+        db, second._config.embedding_model, 384
+    )
     assert second._runtime_epoch == first_epoch == 1
 
     replacement = provider("thenlper/gte-large")
-    replacement._write_runtime_identity(db)
+    replacement._runtime_epoch = storage.write_runtime_identity(
+        db, replacement._config.embedding_model, 384
+    )
     assert replacement._runtime_epoch == 2
     with admit_operation(
         graph_path=db,
@@ -1228,7 +1234,4 @@ def test_persisted_model_mismatch_requires_migration_even_with_null_rows(tmp_pat
         conn.execute(
             "INSERT INTO hermes_provider_meta VALUES ('embedding_model', 'model-a')"
         )
-    provider = CashewMemoryProvider()
-    provider._config = CashewConfig(embedding_model="model-b")
-    provider._embedding_supervisor = types.SimpleNamespace(dimension=384)
-    assert provider._embedding_migration_required(db) is True
+    assert storage.embedding_migration_required(db, "model-b", 384) is True

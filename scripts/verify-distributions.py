@@ -8,7 +8,6 @@ import tarfile
 import zipfile
 from pathlib import PurePosixPath
 
-REQUIRED = PurePosixPath("plugins/memory/cashew/__init__.py")
 FORBIDDEN_PARTS = frozenset(
     {
         ".git",
@@ -65,9 +64,14 @@ def verify_distribution(path: PurePosixPath | str) -> None:
         raise ValueError(f"unsupported artifact: {artifact_path}")
 
     problems: list[str] = []
-    if REQUIRED not in paths:
-        problems.append(f"missing {REQUIRED}")
-    vendor = PurePosixPath("plugins/memory/cashew/_vendor")
+    package = PurePosixPath("plugins/memory/cashew" if is_sdist else "hermes_cashew")
+    if package / "__init__.py" not in paths:
+        problems.append(f"missing {package}/__init__.py")
+    if not is_sdist and any(
+        path.parts[0] in {"plugins", "hermes_cashew.py"} for path in paths
+    ):
+        problems.append("wheel contains a source-only plugin layout")
+    vendor = package / "_vendor"
     for required in (
         "LICENSE",
         "pristine-core.tar.gz",

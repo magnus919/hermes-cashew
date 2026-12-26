@@ -122,6 +122,27 @@ hermes memory setup
 hermes gateway restart
 ```
 
+### Owner-managed wheel
+
+Prefer the [Hermes-managed install](#install). If you own the Python
+environment that runs Hermes Agent v1.1.0, install the Cashew wheel into that
+same environment, select `memory.provider: cashew`, and restart Hermes. On
+POSIX, the in-process loader discovers the `cashew` memory-provider entry
+point without a checkout or a provider symlink. The scheduled script runs in
+the same wheel environment; restart or reinitialize Cashew after replacing or
+moving that environment. This does not cover hosted plugin isolation or make
+Hermes preserve a manually installed wheel across a managed environment
+rebuild.
+
+When upgrading a wheel installed with the old development symlink workaround,
+stop the old Hermes process cleanly, remove only that workaround symlink, and
+keep the profile's Cashew configuration and database. Start Hermes with the
+new wheel environment. A real directory install takes precedence over the
+wheel, so installing both does not switch an existing managed install to the
+wheel. If a crash left an old `cashew-sleep-cycle` job behind, verify its
+identity and remove it before starting the new installation. The old
+unmarked job cannot be safely adopted automatically.
+
 ## Register with Hermes
 
 After installing, set cashew as the active memory provider:
@@ -628,15 +649,11 @@ Tests require no network access and mock the embedding model automatically
 
 ## Architecture Notes
 
-The plugin uses a dual-path loading strategy to support both `pip install -e .`
-(development) and `hermes plugins install` (flat-entry loader):
-
-- **pip / test path**: Python's namespace package mechanism resolves
-  `plugins.memory.cashew` to `plugins/memory/cashew/__init__.py` via `sys.path`
-- **flat-entry path**: Hermes loads `~/.hermes/plugins/cashew/__init__.py` as
-  `_hermes_user_memory.cashew`. The root `__init__.py` detects this context
-  and exec's the nested implementation with `sys.modules` patched so relative
-  imports resolve correctly
+Hermes-managed directory installs load the root `__init__.py`, which exposes
+the implementation under `plugins/memory/cashew/`. Editable installs and tests
+can still import `plugins.memory.cashew` from the source tree. Wheels package
+that same implementation as `hermes_cashew`, outside Hermes' own `plugins`
+package, and declare `cashew` in `hermes_agent.memory_providers`.
 
 ## License
 

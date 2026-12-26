@@ -16,6 +16,7 @@ import pytest
 import plugins.memory.cashew as provider_module
 from plugins.memory.cashew import CashewMemoryProvider, sleep_cron_script
 from plugins.memory.cashew.config import CashewConfig
+from plugins.memory.cashew.cron_reconcile import installation_marker
 
 
 def _install_fake_cron(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -449,6 +450,35 @@ def test_generated_script_rejects_malformed_installation_marker(
 
     assert completed.returncode == 1
     assert "installation marker is malformed" in completed.stderr
+
+
+def test_wheel_marker_refuses_a_different_interpreter_installation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "profile"
+    original_site = tmp_path / "original-env" / "site-packages"
+    replacement_site = tmp_path / "replacement-env" / "site-packages"
+    package = original_site / "hermes_cashew"
+    relative = Path("hermes_cashew/__init__.py")
+    dist = types.SimpleNamespace(
+        files=[relative], locate_file=lambda path: original_site / path
+    )
+    monkeypatch.setattr(
+        sleep_cron_script.importlib.metadata, "distribution", lambda _: dist
+    )
+    monkeypatch.setattr(
+        sleep_cron_script.sysconfig, "get_path", lambda _: str(original_site)
+    )
+    marker = installation_marker(home, package, CashewConfig())
+    assert marker["kind"] == "wheel"
+
+    monkeypatch.setattr(sleep_cron_script, "_INSTALLATION_MARKER", marker)
+    monkeypatch.setattr(
+        sleep_cron_script.sysconfig, "get_path", lambda _: str(replacement_site)
+    )
+    assert sleep_cron_script._installed_wheel_implementation() is None
+    with pytest.raises(RuntimeError, match="no longer matches this cron registration"):
+        sleep_cron_script._load_profile_modules(home)
 
 
 def test_main_rejects_invalid_embedded_effective_config(

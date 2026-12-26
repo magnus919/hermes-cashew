@@ -3787,15 +3787,7 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
 
 
 def register(ctx: Any) -> None:
-    """Hermes discovery entry point — filesystem loader calls this.
-
-    Two code paths:
-    - Directory scanner (source="bundled"|"user" in plugins/memory/__init__.py):
-      ctx is a _ProviderCollector with register_memory_provider.
-    - Entry-point loader (source="entrypoint"): ctx is a PluginContext without
-      register_memory_provider — memory providers are discovered by the
-      directory scanner, not entry points.
-    """
+    """Register a fresh provider for Hermes' directory or packaged-memory loader."""
     register_fn = getattr(ctx, "register_memory_provider", None)
     if register_fn is not None:
         register_fn(CashewMemoryProvider())

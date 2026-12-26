@@ -184,14 +184,14 @@ def _installed_wheel_package(repository: Path) -> Path:
         entry = next(
             (
                 item
-                for item in entry_points(group="hermes_agent.plugins")
+                for item in entry_points(group="hermes_agent.memory_providers")
                 if item.name == "cashew"
             ),
             None,
         )
-        if entry is None or entry.value != "plugins.memory.cashew":
+        if entry is None or entry.value != "hermes_cashew":
             _error("installed wheel has no cashew Hermes entry point")
-        package = Path(installed.locate_file("plugins/memory/cashew")).resolve()
+        package = Path(installed.locate_file("hermes_cashew")).resolve()
     except Exception as exc:
         _error(f"hermes-cashew wheel is not installed in this interpreter: {exc}")
     if not package.is_dir():
@@ -211,27 +211,26 @@ def _verify_wheel_package(package: Path, candidate: Path, record_text: str) -> N
     record_hashes = {
         Path(row[0]): row[1]
         for row in csv.reader(record_text.splitlines())
-        if len(row) == 3 and row[0].startswith("plugins/memory/cashew/") and row[1]
+        if len(row) == 3 and row[0].startswith("hermes_cashew/") and row[1]
     }
     candidate_files = {
-        Path("plugins/memory/cashew") / path.relative_to(candidate)
+        path.relative_to(candidate)
         for path in candidate.rglob("*")
         if path.is_file() and "__pycache__" not in path.parts
     }
     installed_files = {
-        Path("plugins/memory/cashew") / path.relative_to(package)
+        path.relative_to(package)
         for path in package.rglob("*")
         if path.is_file() and "__pycache__" not in path.parts
     }
     if candidate_files != installed_files:
         _error("installed wheel provider files do not match the candidate tree")
     for relative in sorted(candidate_files):
-        relative_package = relative.relative_to("plugins/memory/cashew")
-        candidate_path = candidate / relative_package
-        installed_path = package / relative_package
+        candidate_path = candidate / relative
+        installed_path = package / relative
         if candidate_path.read_bytes() != installed_path.read_bytes():
             _error(f"installed wheel differs from candidate source: {relative}")
-        encoded = record_hashes.get(relative)
+        encoded = record_hashes.get(Path("hermes_cashew") / relative)
         if not encoded or "=" not in encoded:
             _error(f"wheel RECORD hash missing or invalid: {relative}")
         algorithm, expected = encoded.split("=", 1)

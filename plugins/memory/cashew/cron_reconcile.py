@@ -68,16 +68,21 @@ def installation_marker(
     hermes_home: pathlib.Path, implementation: pathlib.Path, config: CashewConfig
 ) -> dict[str, Any]:
     """Build the generated-script marker after validating a supported layout."""
+    from .sleep_cron_script import _installed_wheel_implementation
+
     flat_anchor = hermes_home / "plugins" / "cashew"
     dev_anchor = hermes_home / "hermes-agent" / "plugins" / "memory" / "cashew"
     if (flat_anchor / "plugins" / "memory" / "cashew").resolve() == implementation:
         kind, anchor = "flat", "plugins/cashew"
     elif dev_anchor.resolve() == implementation:
         kind, anchor = "development", "hermes-agent/plugins/memory/cashew"
+    elif _installed_wheel_implementation() == implementation:
+        kind, anchor = "wheel", "hermes_cashew"
     else:
         raise RuntimeError(
             "Cashew must be installed at the selected HERMES_HOME flat or "
-            "development anchor before its cron job can be registered"
+            "development anchor, or as a wheel in the running interpreter, "
+            "before its cron job can be registered"
         )
     snapshot = effective_config_snapshot(config)
     return {

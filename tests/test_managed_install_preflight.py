@@ -57,16 +57,18 @@ def test_runtime_origins_reject_incomplete_or_ambiguous_evidence(
 
 
 def test_probe_executes_only_with_the_committed_workspace(
-    tmp_path: Path, runner, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, runner
 ) -> None:
     tmp_path = tmp_path.resolve()
-    generation = tmp_path / "generation"
+    generations = tmp_path / "profile/installs/install-key/environments"
+    generation = generations / "generation"
+    venv = generation / "venv"
     subprocess.run(
-        [sys.executable, "-m", "venv", "--without-pip", str(generation)],
+        [sys.executable, "-m", "venv", "--without-pip", str(venv)],
         timeout=30,
         check=True,
     )
-    python = generation / "bin/python"
+    python = venv / "bin/python"
     purelib = Path(
         subprocess.check_output(
             [
@@ -84,8 +86,21 @@ def test_probe_executes_only_with_the_committed_workspace(
             path = root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(f"TAG = {tag!r}\n")
+    pm = overlay / "pm"
+    pm.mkdir()
+    (pm / "environments.py").write_text(
+        "from pathlib import Path\n"
+        f"def committed_venv(host): return Path({str(venv)!r})\n"
+        f"def install_state_dir(host): return Path({str(generations.parent)!r})\n"
+        "def venv_python(venv): return venv / 'bin/python'\n"
+    )
     probe = tmp_path / "probe.py"
-    probe.write_text("import agent.memory_manager as manager; print(manager.TAG)\n")
+    probe.write_text(
+        "import os, sys\n"
+        "import agent.memory_manager as manager\n"
+        "assert sys.flags.isolated and 'PYTHONPATH' not in os.environ\n"
+        "print(manager.TAG)\n"
+    )
     profile = runner.ManagedProfile(
         tmp_path,
         tmp_path / "profile",
@@ -94,15 +109,46 @@ def test_probe_executes_only_with_the_committed_workspace(
         tmp_path / "cashew.git",
         frozenset(),
     )
-    monkeypatch.setattr(profile, "python", lambda: str(python))
     script_path = purelib / "planned-workspace.pth"
     script_path.write_text(str(workspace) + "\n")
     assert profile.run_managed(probe).splitlines()[-1] == "committed"
+    provider = profile.code / "plugins/memory/cashew"
+    provider.mkdir(parents=True)
+    (provider / "__init__.py").write_text("class Provider: pass\n")
+    (provider / "cron_reconcile.py").write_text(
+        "CRON_SCRIPT_NAME = 'cashew-sleep-cycle.py'\n"
+        "def is_private_script_path(script): return not script.is_symlink()\n"
+        "def reconcile_existing_sleep_cron(home): return {'home': str(home)}\n"
+    )
+    (profile.home / "scripts").mkdir()
+    (profile.home / "scripts" / runner.SLEEP_SCRIPT).touch()
+    (workspace / "plugins/memory/__init__.py").write_text(
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "def load_memory_provider(name, *, register_skills):\n"
+        "    assert sys.flags.isolated and 'PYTHONPATH' not in os.environ\n"
+        "    assert name == 'cashew' and not register_skills\n"
+        "    sys.path.append(str(Path(os.environ['HERMES_HOME']) / 'plugins/cashew/plugins/memory'))\n"
+        "    from cashew import Provider\n"
+        "    return Provider()\n"
+    )
+    cron_probe = runner.HERE / "managed_cron.py"
+    profile.run_managed(cron_probe, "check")
+    output = profile.run_managed(cron_probe, "reconcile")
+    assert json.loads(output.splitlines()[-1]) == {"home": str(profile.home)}
+    other_workspace = generations / "other/workspace"
+    other_workspace.parent.mkdir()
+    workspace.rename(other_workspace)
+    workspace.symlink_to(other_workspace, target_is_directory=True)
+    with pytest.raises(RuntimeError, match="sibling workspace"):
+        profile.run_managed(probe)
+    workspace.unlink()
+    other_workspace.rename(workspace)
     script_path.write_text(str(overlay) + "\n")
     with pytest.raises(
         subprocess.CalledProcessError, match="returned non-zero"
     ) as error:
-        profile.run_managed(probe)
+        profile.run_managed(cron_probe, "check")
     assert "unexpected PM origin" in error.value.output
 
 

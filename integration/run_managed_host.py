@@ -44,6 +44,7 @@ ORIGIN_RECORD = "MANAGED_HERMES_ORIGINS "
 PM_HOST_MODULES = (
     ("hermes_constants", "hermes_constants.py"),
     ("hermes_cli.config", "hermes_cli/config.py"),
+    ("cron.jobs", "cron/jobs.py"),
     ("cron.scheduler", "cron/scheduler.py"),
     ("agent.memory_manager", "agent/memory_manager.py"),
     ("plugins.memory", "plugins/memory/__init__.py"),
@@ -51,7 +52,10 @@ PM_HOST_MODULES = (
 PM_PROBE = (
     "import importlib.util, json, runpy, sys\n"
     "from pathlib import Path\n"
-    "workspace = (Path(sys.prefix) / 'workspace').resolve(strict=True)\n"
+    "venv = Path(sys.argv[1])\n"
+    "if Path(sys.prefix).resolve(strict=True) != venv:\n"
+    "    raise RuntimeError('probe did not enter the selected PM venv')\n"
+    "workspace = venv.parent / 'workspace'\n"
     "origins = []\n"
     f"for module, relative in {PM_HOST_MODULES!r}:\n"
     "    origin = Path(importlib.util.find_spec(module).origin).resolve(strict=True)\n"
@@ -59,8 +63,8 @@ PM_PROBE = (
     "        raise RuntimeError(f'unexpected PM origin for {module}: {origin}')\n"
     "    origins.append(str(origin))\n"
     f"print({ORIGIN_RECORD!r} + json.dumps(origins), flush=True)\n"
-    "script = Path(sys.argv[1]).resolve(strict=True)\n"
-    "sys.argv = [str(script), *sys.argv[2:]]\n"
+    "script = Path(sys.argv[2]).resolve(strict=True)\n"
+    "sys.argv = [str(script), *sys.argv[3:]]\n"
     "sys.path.append(str(script.parent))\n"
     "runpy.run_path(str(script), run_name='__main__')"
 )
@@ -380,38 +384,73 @@ class ManagedProfile:
         self.verify_install(revision, pinned=pinned)
 
     def python(self) -> str:
-        path = self.run(
+        selection = self.run(
             sys.executable,
+            "-B",
             "-c",
-            "from pathlib import Path; from pm.environments import project_python; "
-            f"print(project_python(Path({str(self.host)!r})))",
+            "from pathlib import Path\n"
+            "from pm.environments import committed_venv, install_state_dir, venv_python\n"
+            "import json, sys\n"
+            "host = Path(sys.argv[1])\n"
+            "venv = committed_venv(host)\n"
+            "if venv is None:\n"
+            "    raise RuntimeError('no committed PM environment')\n"
+            "print(json.dumps([str(install_state_dir(host) / 'environments'), "
+            "str(venv_python(venv))]))",
+            str(self.host),
             quiet=True,
         )
-        python = Path(path)
-        assert python.is_file() and python.parent.resolve().is_relative_to(self.root)
-        return path
+        generations, python = map(Path, json.loads(selection))
+        venv = python.parent.parent
+        if (
+            not generations.is_relative_to(self.root)
+            or venv.parent.parent != generations
+        ):
+            raise RuntimeError("PM interpreter is outside the lane's generations")
+        self.pm_workspace(python)
+        return str(python)
+
+    def pm_workspace(self, python: Path) -> Path:
+        venv = python.parent.parent
+        workspace = venv.parent / "workspace"
+        if (
+            not venv.is_relative_to(self.root)
+            or venv.is_relative_to(self.host)
+            or venv.name != "venv"
+            or not python.is_file()
+            or not (venv / "pyvenv.cfg").is_file()
+            or python.parent.resolve() != python.parent
+            or not workspace.is_dir()
+            or workspace.resolve() != workspace
+        ):
+            raise RuntimeError("expected a private PM venv and its sibling workspace")
+        return workspace
 
     def run_managed(
-        self, script: Path, *args: str, env: dict[str, str] | None = None
+        self,
+        script: Path,
+        *args: str,
+        env: dict[str, str] | None = None,
+        python: str | None = None,
     ) -> str:
         runtime_env = dict(self.env if env is None else env)
         runtime_env.pop("PYTHONPATH", None)
         runtime_env["HERMES_DISABLE_LAZY_INSTALLS"] = "1"
+        python = self.python() if python is None else python
+        workspace = self.pm_workspace(Path(python))
         output = self.run(
-            self.python(),
+            python,
             "-I",
             "-B",
             "-c",
             PM_PROBE,
+            str(workspace.parent / "venv"),
             str(script),
             *args,
             env=runtime_env,
         )
         origins = parse_runtime_origins(output)
-        if any(
-            not path.is_relative_to(self.root) or path.is_relative_to(self.host)
-            for path in origins
-        ):
+        if origins != [workspace / relative for _, relative in PM_HOST_MODULES]:
             raise RuntimeError(
                 "managed probe used Hermes outside the committed PM workspace"
             )
@@ -419,22 +458,25 @@ class ManagedProfile:
 
     def probe(self, phase: str) -> dict:
         python = self.python()
+        workspace = self.pm_workspace(Path(python))
         purelib = Path(
             self.run(
                 python,
+                "-I",
+                "-B",
                 "-c",
                 "import sysconfig; print(sysconfig.get_path('purelib'))",
                 quiet=True,
             )
         ).resolve(strict=True)
-        assert purelib.is_relative_to(self.root), purelib
+        assert purelib.is_relative_to(workspace.parent / "venv"), purelib
         fixture_pth = purelib / "cashew-managed-qualification.pth"
         # Hermes cron selects the committed venv directly and drops PYTHONPATH.
         # Put only the test model in that venv for the duration of the probe.
         with fixture_pth.open("x", encoding="utf-8") as handle:
             handle.write(f"import sys; sys.path.insert(0, {str(self.fixture)!r})\n")
         try:
-            out = self.run_managed(HERE / "managed_lifecycle.py", phase)
+            out = self.run_managed(HERE / "managed_lifecycle.py", phase, python=python)
         finally:
             fixture_pth.unlink()
         return json.loads(out.splitlines()[-1])
@@ -458,15 +500,7 @@ def cron_snapshot(profile: ManagedProfile) -> dict:
     script = profile.home / "scripts" / SLEEP_SCRIPT
     assert script.parent.resolve().is_relative_to(profile.home)
     assert script.is_file() and not script.is_symlink()
-    output = profile.run(
-        sys.executable,
-        "-c",
-        "import json, os; from pathlib import Path; "
-        "from cron.jobs import list_jobs, use_cron_store\n"
-        "with use_cron_store(Path(os.environ['HERMES_HOME'])):\n"
-        f"    print({CRON_RECORD!r} + json.dumps(list_jobs(include_disabled=True)))",
-        quiet=True,
-    )
+    output = profile.run_managed(HERE / "managed_cron.py", "snapshot")
     records = [
         row.removeprefix(CRON_RECORD)
         for row in output.splitlines()
@@ -497,33 +531,14 @@ def cron_snapshot(profile: ManagedProfile) -> dict:
 def transition_seeded_cron(profile: ManagedProfile, before: dict) -> dict:
     assert cron_snapshot(profile) == before
     profile.require_clean_checkout()
-    reconcile = (
-        "import inspect, json, os, sys\n"
-        "from importlib import import_module\n"
-        "from pathlib import Path\n"
-        "from plugins.memory import load_memory_provider\n"
-        "home = Path(os.environ['HERMES_HOME']).resolve()\n"
-        "provider = load_memory_provider('cashew', register_skills=False)\n"
-        "expected = home / 'plugins/cashew/plugins/memory/cashew'\n"
-        "assert provider is not None\n"
-        "assert Path(inspect.getfile(type(provider))).resolve() == expected / '__init__.py'\n"
-        "module = import_module(f'{type(provider).__module__}.cron_reconcile')\n"
-        "assert Path(module.__file__).resolve() == expected / 'cron_reconcile.py'\n"
-        "script = home / 'scripts' / module.CRON_SCRIPT_NAME\n"
-        "assert script.is_file() and module.is_private_script_path(script)\n"
-        "if sys.argv[1] == 'reconcile':\n"
-        "    print(json.dumps(module.reconcile_existing_sleep_cron(home)))"
-    )
-    python = profile.python()
-    profile.run(python, "-B", "-c", reconcile, "check")
+    probe = HERE / "managed_cron.py"
+    profile.run_managed(probe, "check")
     token = hashlib.sha256(str(profile.home).encode("utf-8")).hexdigest()[:16]
     prompt = f"hermes-cashew sleep cycle [{token}]"
     profile.cli("cron", "edit", before["id"], "--prompt", prompt)
     marked = {**before, "prompt": prompt}
     assert cron_snapshot(profile) == marked
-    result = json.loads(
-        profile.run(python, "-B", "-c", reconcile, "reconcile").splitlines()[-1]
-    )
+    result = json.loads(profile.run_managed(probe, "reconcile").splitlines()[-1])
     assert result == {
         "status": "reconciled",
         "job_id": before["id"],

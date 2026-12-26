@@ -2,24 +2,29 @@
 
 from __future__ import annotations
 
+import sqlite3
 import sys
 import types
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 import plugins.memory.cashew as provider_module
+from integration.run_pinned_host import _legacy_cron_script
 from plugins.memory.cashew import CashewMemoryProvider
+from plugins.memory.cashew.admission import OperationAdmissionError
 from plugins.memory.cashew.config import CashewConfig
 from plugins.memory.cashew.cron_reconcile import (
     CRON_JOB_NAME,
     CRON_SCRIPT_NAME,
     cron_prompt,
     profile_identity,
+    reconcile_existing_sleep_cron,
     stage_script,
 )
+from plugins.memory.cashew.locking import try_maintenance_lock
 from plugins.memory.cashew.log_filter import (
     acquire_provider_scrub_filters,
     release_provider_scrub_filters,
@@ -46,7 +51,12 @@ def _install_fake_cron(monkeypatch, jobs: list[dict]):
 
     module.list_jobs = list_jobs
     module.list_calls = list_calls
-    module.remove_job = lambda job_id: removed.append(job_id)
+
+    def remove_job(job_id):
+        removed.append(job_id)
+        return True
+
+    module.remove_job = remove_job
     module.parse_schedule = lambda schedule: schedule
 
     @contextmanager
@@ -99,6 +109,166 @@ def _owned_job(home: Path, job_id: str, schedule: str) -> dict:
     }
 
 
+@pytest.mark.parametrize(
+    ("reference", "mixed", "enabled", "entrypoint"),
+    [
+        (CRON_SCRIPT_NAME, False, True, "register"),
+        (f"./{CRON_SCRIPT_NAME}", True, False, "register"),
+        ("absolute", True, True, "reconcile"),
+        ("~/scripts/alias.py", True, False, "reconcile"),
+        ("./~another-user/unknown-alias.py", False, True, "register"),
+        ("alias.py", False, False, "register"),
+        ("unreadable.py", True, True, "register"),
+        ("monitor", True, True, "reconcile"),
+        ("monitor-whitespace", True, False, "reconcile"),
+        ("monitor-whitespace", True, False, "register"),
+        (CRON_SCRIPT_NAME, True, False, "disable"),
+        (CRON_SCRIPT_NAME, True, False, "suspend"),
+    ],
+)
+def test_unowned_script_reference_blocks_cron_changes(
+    tmp_path, monkeypatch, reference, mixed, enabled, entrypoint
+):
+    script = tmp_path / "scripts" / CRON_SCRIPT_NAME
+    script.parent.mkdir()
+    script.write_bytes(b"# unchanged prior v0.10.3 script\n")
+    (script.parent / "alias.py").symlink_to(script.name)
+    if reference == "unreadable.py":
+        resolve = Path.resolve
+
+        def resolve_unless_unreadable(path, *args, **kwargs):
+            if path.name == reference:
+                raise PermissionError(path)
+            return resolve(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "resolve", resolve_unless_unreadable)
+    unowned = _owned_job(tmp_path, "legacy", "every 17h")
+    unowned.update(
+        prompt="hermes-cashew sleep cycle",
+        script=str(script) if reference == "absolute" else reference,
+        enabled=enabled,
+    )
+    if reference in {"monitor", "monitor-whitespace"}:
+        value = f"./{CRON_SCRIPT_NAME}"
+        if reference == "monitor-whitespace":
+            value = f" \t{value} \n"
+        unowned.update(script=None, monitor_script=value)
+    jobs = [unowned]
+    if mixed:
+        jobs.extend(_owned_job(tmp_path, f"owned-{n}", "every 12h") for n in range(2))
+    before = [dict(job) for job in jobs]
+    removed, created, updated, stores = _install_fake_cron(monkeypatch, jobs)
+    provider = _provider(tmp_path, sleep_cycles=entrypoint != "disable")
+    baseline = script.stat().st_ino
+
+    if entrypoint == "reconcile":
+        result = reconcile_existing_sleep_cron(
+            tmp_path, implementation=Path(__file__).parents[1] / "plugins/memory/cashew"
+        )
+        assert result == {
+            "status": "failed",
+            "reason": "cron_ownership_conflict",
+            "job_id": None,
+            "script_updated": False,
+            "jobs_removed": 0,
+        }
+    elif entrypoint == "suspend":
+        provider._suspend_sleep_cron()
+        assert provider._health_cron == "conflict"
+        assert provider._sleep_cron_job_id is None
+    else:
+        provider._register_sleep_cron()
+        assert provider._health_cron == "conflict"
+        assert provider._sleep_cron_job_id is None
+
+    assert jobs == before
+    assert removed == (["owned-0", "owned-1"] if entrypoint == "suspend" else [])
+    assert not (created or updated)
+    assert stores == [tmp_path]
+    assert sys.modules["cron.jobs"].list_calls == [True]
+    assert script.read_bytes() == b"# unchanged prior v0.10.3 script\n"
+    assert script.stat().st_ino == baseline
+
+
+@pytest.mark.parametrize("entrypoint", ["register", "reconcile"])
+def test_missing_script_with_unowned_case_alias_is_not_created(
+    tmp_path, monkeypatch, entrypoint
+):
+    script = tmp_path / "scripts" / CRON_SCRIPT_NAME
+    script.parent.mkdir()
+    unowned = _owned_job(tmp_path, "unowned-alias", "every 17h")
+    unowned.update(prompt="user job", script=CRON_SCRIPT_NAME.upper())
+    jobs = [unowned]
+    if entrypoint == "reconcile":
+        jobs.append(_owned_job(tmp_path, "owned", "every 12h"))
+    before = [dict(job) for job in jobs]
+    removed, created, updated, _stores = _install_fake_cron(monkeypatch, jobs)
+    provider = _provider(tmp_path)
+
+    if entrypoint == "register":
+        provider._register_sleep_cron()
+        assert provider._health_cron == "conflict"
+    else:
+        result = reconcile_existing_sleep_cron(tmp_path)
+        assert result["status"] == "failed"
+        assert result["reason"] == "cron_ownership_conflict"
+
+    assert jobs == before
+    assert not (removed or created or updated)
+    assert not script.exists()
+
+
+@pytest.mark.parametrize("entrypoint", ["register", "reconcile"])
+@pytest.mark.parametrize("alias", ["directory", "file", "hardlink"])
+def test_cross_profile_script_alias_blocks_changes(
+    tmp_path, monkeypatch, entrypoint, alias
+):
+    home = tmp_path / "primary"
+    script = home / "scripts" / CRON_SCRIPT_NAME
+    peer_script = tmp_path / "peer" / "scripts" / CRON_SCRIPT_NAME
+    peer_script.parent.mkdir(parents=True)
+    peer_script.write_bytes(b"# another profile's script\n")
+    home.mkdir()
+    if alias == "directory":
+        script.parent.symlink_to(peer_script.parent, target_is_directory=True)
+    else:
+        script.parent.mkdir()
+        if alias == "file":
+            script.symlink_to(peer_script)
+        else:
+            script.hardlink_to(peer_script)
+    provider = _provider(home)
+    jobs = [_owned_job(home, "owned", "every 12h")]
+    before = [dict(job) for job in jobs]
+    removed, created, updated, stores = _install_fake_cron(monkeypatch, jobs)
+
+    if entrypoint == "register":
+        provider._register_sleep_cron()
+        assert provider._health_cron == "conflict"
+    else:
+        result = reconcile_existing_sleep_cron(
+            home, implementation=Path(__file__).parents[1] / "plugins/memory/cashew"
+        )
+        assert result["reason"] == "cron_ownership_conflict"
+    assert stores == [home]
+    assert jobs == before
+    assert not (removed or created or updated)
+    assert peer_script.read_bytes() == b"# another profile's script\n"
+    assert script.samefile(peer_script)
+
+
+def test_same_name_with_other_script_is_not_a_conflict(tmp_path, monkeypatch):
+    job = _owned_job(tmp_path, "other", "every 17h")
+    job.update(script="other-script.py", prompt="user job")
+    removed, created, updated, _stores = _install_fake_cron(monkeypatch, [job])
+
+    _provider(tmp_path)._register_sleep_cron()
+
+    assert not (removed or updated)
+    assert len(created) == 1
+    assert job["script"] == "other-script.py"
+
+
 def test_disabling_sleep_removes_persisted_job_before_host_uninstall(
     tmp_path, monkeypatch
 ):
@@ -147,6 +317,147 @@ def test_suspend_removes_disabled_owned_job(tmp_path, monkeypatch):
 
     assert removed == ["paused"]
     assert sys.modules["cron.jobs"].list_calls == [True]
+
+
+@pytest.mark.parametrize("problem", ["false", "exception", "duplicate-id"])
+def test_suspend_does_not_report_unconfirmed_removal_as_disabled(
+    tmp_path, monkeypatch, problem
+):
+    owned = _owned_job(tmp_path, "owned", "every 12h")
+    jobs = [owned]
+    if problem == "duplicate-id":
+        jobs.append({"id": owned["id"], "script": CRON_SCRIPT_NAME})
+    before = list(jobs)
+    _install_fake_cron(monkeypatch, jobs)
+    provider = _provider(tmp_path)
+    attempts = []
+
+    def remove_job(job_id):
+        attempts.append(job_id)
+        if problem == "exception":
+            raise OSError("test removal failure")
+        return False
+
+    monkeypatch.setattr(sys.modules["cron.jobs"], "remove_job", remove_job)
+    provider._suspend_sleep_cron()
+    assert provider._health_cron == "failed"
+    assert jobs == before
+    assert attempts == ([] if problem == "duplicate-id" else ["owned"])
+
+
+def _graph_identity(provider: CashewMemoryProvider):
+    with provider._operation_admission() as admission:
+        return (
+            admission.graph_path,
+            admission.model,
+            admission.embedding_dim,
+            admission.epoch,
+        )
+
+
+@pytest.mark.parametrize("failure", ["contention", "identity", "admission-error"])
+@pytest.mark.parametrize(
+    "sqlite_version,cache_disabled",
+    [((3, 47, 1), True), ((3, 51, 3), False)],
+    ids=["cache-disabled", "cache-enabled"],
+)
+def test_later_session_preserves_peer_cron_only_when_bootstrap_is_contended(
+    tmp_path, monkeypatch, failure, sqlite_version, cache_disabled
+):
+    job = _owned_job(tmp_path, "original", "every 12h")
+    removed, created, _updated, _stores = _install_fake_cron(monkeypatch, [job])
+    monkeypatch.setattr(provider_module, "_HAS_HERMES_CRON", True)
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", sqlite_version)
+    first = _provider(tmp_path)
+    second = CashewMemoryProvider()
+    try:
+        first.initialize("first", hermes_home=str(tmp_path))
+        assert first._embedding_identity_ready
+        assert first._cache_writes_disabled is cache_disabled
+        assert first._sleep_cron_job_id == "original"
+        worker = first._embedding_supervisor
+        process = worker._process
+        assert process.poll() is None
+        baseline = _graph_identity(first)
+        marker = "crimson observatory"
+        with closing(sqlite3.connect(first._db_path)) as conn:
+            conn.execute(
+                "INSERT INTO thought_nodes (id, content, node_type, domain, timestamp) "
+                "VALUES ('keyword', ?, 'fact', 'test', '2026-01-01')",
+                (marker,),
+            )
+            conn.commit()
+
+        if failure == "identity":
+            migrations = []
+
+            def fail_migration(path, **_kwargs):
+                migrations.append(Path(path))
+                raise RuntimeError("synthetic migration failure")
+
+            monkeypatch.setattr(
+                "plugins.memory.cashew._vendor.scripts.migrate_embeddings.migrate_embeddings",
+                fail_migration,
+            )
+            with closing(sqlite3.connect(first._db_path)) as conn:
+                updated_identity = conn.execute(
+                    "UPDATE hermes_provider_meta SET value = '1' WHERE key = 'embedding_dim'"
+                )
+                assert updated_identity.rowcount == 1
+                conn.commit()
+            second.initialize("second", hermes_home=str(tmp_path))
+            assert migrations == [first._db_path]
+        elif failure == "admission-error":
+
+            def reject_admission(**_kwargs):
+                raise OperationAdmissionError(
+                    "synthetic non-contention admission error"
+                )
+
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    provider_module.storage, "admit_operation", reject_admission
+                )
+                second.initialize("second", hermes_home=str(tmp_path))
+        else:
+            admit = provider_module.storage.admit_operation
+
+            def admit_without_wait(**kwargs):
+                return admit(**{**kwargs, "deadline": 0.0})
+
+            with (
+                monkeypatch.context() as patch,
+                try_maintenance_lock(first._db_path) as lock,
+            ):
+                patch.setattr(
+                    provider_module.storage, "admit_operation", admit_without_wait
+                )
+                assert lock is not None
+                second.initialize("second", hermes_home=str(tmp_path))
+
+        health = second.health_status()
+        assert health["reason_code"] == "identity_unresolved"
+        assert not second._embedding_identity_ready
+        assert marker in second.prefetch(marker)
+        assert second._sleep_cron_job_id is None
+        second.sync_turn("must not write", "must not write")
+        assert second._sync_queue.empty()
+        assert removed == ([] if failure == "contention" else ["original"])
+        assert not created
+        if failure == "contention":
+            second.shutdown()
+            second.initialize("retry", hermes_home=str(tmp_path))
+            assert (
+                second._embedding_identity_ready and _graph_identity(second) == baseline
+            )
+            assert first._sleep_cron_job_id == second._sleep_cron_job_id == "original"
+            assert not removed and not created
+            assert first._embedding_supervisor is worker
+            assert worker._process is process and process.poll() is None
+            assert _graph_identity(first) == baseline
+    finally:
+        second.shutdown()
+        first.shutdown()
 
 
 def test_schedule_change_updates_owned_job_and_refreshes_script(tmp_path, monkeypatch):
@@ -370,16 +681,7 @@ def test_reconcile_existing_sleep_cron_upgrades_inactive_profile_without_touchin
     impl = Path(provider_module.__file__).parent.resolve()
     marker = installation_marker(profile_a, impl, provider_a._config)
     template = (impl / "sleep_cron_script.py").read_text(encoding="utf-8")
-    legacy_template = template.replace(
-        "        if not config_module.is_memory_provider_active(hermes_home):\n"
-        "            print(json.dumps({}))\n"
-        "            return\n",
-        "",
-    ).replace(
-        "                if not config_module.is_memory_provider_active(hermes_home):\n"
-        '                    raise _CronAdmissionError("Cashew memory provider is inactive")\n',
-        "",
-    )
+    legacy_template = _legacy_cron_script(template)
     script_a = profile_a / "scripts" / CRON_SCRIPT_NAME
     script_a.parent.mkdir(parents=True)
     if mismatch:

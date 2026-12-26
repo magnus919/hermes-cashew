@@ -15,7 +15,7 @@ from contextlib import contextmanager
 
 import pytest
 
-from plugins.memory.cashew import CashewMemoryProvider
+from plugins.memory.cashew import CashewMemoryProvider, storage
 from plugins.memory.cashew.config import CONFIG_FILENAME, DEFAULTS, CashewConfig
 from plugins.memory.cashew.embedding_process import EmbeddingSupervisor
 
@@ -94,14 +94,14 @@ def test_initialize_serializes_ownership_and_defers_second_profile(
     """A second initialize cannot replace state while the first owns setup."""
     entered_schema = threading.Event()
     release_schema = threading.Event()
-    real_ensure_schema = CashewMemoryProvider._ensure_db_schema
+    real_ensure_schema = storage.ensure_db_schema
 
-    def blocked_schema(provider, db_path):
+    def blocked_schema(db_path):
         entered_schema.set()
         assert release_schema.wait(timeout=2.0)
-        return real_ensure_schema(provider, db_path)
+        return real_ensure_schema(db_path)
 
-    monkeypatch.setattr(CashewMemoryProvider, "_ensure_db_schema", blocked_schema)
+    monkeypatch.setattr(storage, "ensure_db_schema", blocked_schema)
     home_a = tmp_path / "profile-a"
     home_b = tmp_path / "profile-b"
     p = CashewMemoryProvider()
@@ -135,14 +135,14 @@ def test_shutdown_cancels_blocked_initialize_without_publishing_worker(
     """Shutdown during setup cannot leave a worker using cleared state."""
     entered_schema = threading.Event()
     release_schema = threading.Event()
-    real_ensure_schema = CashewMemoryProvider._ensure_db_schema
+    real_ensure_schema = storage.ensure_db_schema
 
-    def blocked_schema(provider, db_path):
+    def blocked_schema(db_path):
         entered_schema.set()
         assert release_schema.wait(timeout=2.0)
-        return real_ensure_schema(provider, db_path)
+        return real_ensure_schema(db_path)
 
-    monkeypatch.setattr(CashewMemoryProvider, "_ensure_db_schema", blocked_schema)
+    monkeypatch.setattr(storage, "ensure_db_schema", blocked_schema)
     p = CashewMemoryProvider()
     first = threading.Thread(
         target=p.initialize,

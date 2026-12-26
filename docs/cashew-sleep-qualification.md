@@ -1,11 +1,14 @@
-# Cashew engine qualification: hold the September-to-November refresh
+# Historical Cashew engine qualification: rejected September-to-November refresh
 
-Do not replace the bundled engine or close [#290](https://github.com/magnus919/hermes-cashew/issues/290)
-or [#291](https://github.com/magnus919/hermes-cashew/issues/291) on this evidence.
+Do not use this historical run to replace the bundled engine or close
+[#290](https://github.com/magnus919/hermes-cashew/issues/290) or
+[#291](https://github.com/magnus919/hermes-cashew/issues/291).
+The [current source selection](upstream-compatibility.md#baseline-and-release-policy)
+uses a different, separately approved composition.
 The proposed composite passes the nine existing candidate contracts, but fails
 the consolidation outcome gates on synthetic SQLite brains. Retaining the
-current pin avoids introducing new failures; it does not satisfy #291 or fix
-existing manual-pin behavior.
+then-current pin avoided introducing those failures; it did not satisfy #291
+or fix existing manual-pin behavior.
 
 ## Candidate identities
 
@@ -35,7 +38,7 @@ checked. No runtime file, dependency or package identity was changed.
 
 ## Outcome comparison
 
-| Outcome | Current pin | Proposed composite |
+| Outcome | Prior pin at time of trial | Rejected scratch composite |
 | --- | --- | --- |
 | [#142](https://github.com/rajkripal/cashew/pull/142): closure | No closure phase. | Genuine completion works and repeats are idempotent. Later contextual IDs, blocked work and the pinned commitment remain live. **Hold:** `Completed: may have fixed …, needs verification` also decays its referenced commitment. |
 | [#143](https://github.com/rajkripal/cashew/pull/143): historical audit | Scheduled pipeline deletes a 15-day-old row. | The row survives two cycles and reopening the database. Explicit `gc_decay_audit(..., retention_days=7)` removes it. Audit storage grows with events unless the owner chooses to prune it; no production growth rate was measured. |

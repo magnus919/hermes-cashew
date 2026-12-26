@@ -113,8 +113,8 @@ done
 - **No `~/.hermes` writes.** All paths scope under `hermes_home`. Tests use `tmp_path` fixture.
 - **`sync_turn` must return <10 ms.** Bounded queue + daemon worker; shutdown gives already-accepted turns a bounded opportunity to drain.
 - **Cashew engine**: private bundle of composite commit
-  `fcb4919ac37144bfbeb822eaafc668a4bdceb791` (tree
-  `29d97fb93c7998c97be0da8f19b90c6523f9d1e9`). Provenance includes the full
+  `544cff507137eb69193b45689a5ba1f40f7a853d` (tree
+  `94f632e252bf4a9cbbc553e366861cbdfe124ff2`). Provenance includes the full
   upstream archive SHA-256, pristine/runtime file hashes, and import relocation.
   Verify using `scripts/verify-cashew-baseline.py`. Never import generic `core`:
   adapter imports must use `._vendor.core`. Replace the bundled snapshot only

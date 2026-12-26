@@ -28,19 +28,25 @@ Issue #188 tested this candidate baseline:
 | cashew-brain | `fcb4919ac37144bfbeb822eaafc668a4bdceb791` | Immutable [composite fork archive](https://github.com/magnus919/true/archive/fcb4919ac37144bfbeb822eaafc668a4bdceb791.tar.gz), locked with archive SHA-256 `23765a473ab550db86856fd4b8f0a011d6046196f2e87ebb263a752e8d114db3`. Tree `29d97fb93c7998c97be0da8f19b90c6523f9d1e9` combines PR 136 (`ac090ce75ffd2e97dac257cee9430628c68aa241`) and PR 137 (`cb940f34c15460b87831748b2e702334c1c5fbd0`). The installed `core/session.py` SHA-256 is `0ce60cc63adf4fb7136581aee722bb10e9a344e556b6fb98f4d46855d53c36cd`. |
 | Hermes Agent loader/lifecycle evidence | `990473a79c6b0396b0a648fdd85ee8f7a5c267d3` | The #199 lane merged in wrapper commit `cc1e31c66b1f0cf72079d91497e21c7347c47c99`. Its flat and development loader, auxiliary routing, lifecycle, and cron contracts also passed in a fresh environment containing the exact #188 source pin. The embedding model and external client were deterministic fakes; Hermes, SQLite 3.47.1, and the Cashew package boundary were real. This is bounded compatibility evidence, not a published Hermes minimum-version promise or native embedding-crash proof. |
 
-The selected source is a composite fork at `fcb4919ac37144bfbeb822eaafc668a4bdceb791`,
-tree `29d97fb93c7998c97be0da8f19b90c6523f9d1e9`, combining PR 136
-(`ac090ce75ffd2e97dac257cee9430628c68aa241`) and PR 137
-(`cb940f34c15460b87831748b2e702334c1c5fbd0`). Production installs use the
-bundled source identified by the archive and digest below rather than floating on
-Cashew `main`. The composite contains the earlier PR 136 commit and the
-still-noncanonical PR 137 commit. It is not the current merged PR 136 tip.
-A later source change must independently verify both required contracts before
-replacing this snapshot with a canonical upstream revision or release.
+The selected source is the approved composite at
+`544cff507137eb69193b45689a5ba1f40f7a853d`, tree
+`94f632e252bf4a9cbbc553e366861cbdfe124ff2`. It applies upstream PRs
+[#137](https://github.com/rajkripal/cashew/pull/137),
+[#149](https://github.com/rajkripal/cashew/pull/149),
+[#150](https://github.com/rajkripal/cashew/pull/150),
+[#151](https://github.com/rajkripal/cashew/pull/151), and
+[#152](https://github.com/rajkripal/cashew/pull/152), in that order, to Cashew main
+`1bb7ae6549a9814e58c866ca18f70d760e9bf493`. It excludes #148's process-wide
+no-touch option. The final merge's ordered parents are
+`f6ce686a33dffc7a099b903bea486a8f85e77b68` and
+`aef854b28ffbd35f60f585c8decc936de1dd7ff4`.
+This exception is specific to that immutable source; it is not an upstream
+release or permission to follow a moving branch. Prefer a canonical revision
+when it meets the same contracts and passes qualification.
 
 ```text
-https://github.com/magnus919/true/archive/fcb4919ac37144bfbeb822eaafc668a4bdceb791.tar.gz
-sha256=23765a473ab550db86856fd4b8f0a011d6046196f2e87ebb263a752e8d114db3
+https://github.com/magnus919/true/archive/544cff507137eb69193b45689a5ba1f40f7a853d.tar.gz
+sha256=e51caf207ed1feeddd4c8d4162d2246830e45d3ec3d893abe83206b57191f8c5
 ```
 
 Discussion [#261](https://github.com/magnus919/hermes-cashew/discussions/261)
@@ -210,7 +216,7 @@ graph read-only, independently of the candidate's profile and default graph.
 | --- | --- | --- | --- |
 | [`embedding_compat.py`](../plugins/memory/cashew/embedding_compat.py) and provider binding | The adapter must select the configured model, retain safe CPU fallback, and prevent one Hermes profile/session from inheriting another's backend state. | The selected source accepts injected service dependencies but does not expose that service to ordinary graph operations. Commit `394d6cffe308ba106df8db750248f1ff272bb814` only guards daemon dimension mismatch. | **Retain.** See [embedding model binding](#embedding-model-binding) for the readers, ordering, and individual removal criteria. |
 | Embedding-dimension and `vec_embeddings` migration/create in [`__init__.py`](https://github.com/magnus919/hermes-cashew/blob/b14d7b013ac0e95314f78cca6cacfef202a30654/plugins/memory/cashew/__init__.py#L821-L1080) | Older brains can contain the rowid-shaped vec schema or vectors from a previous model dimension. The adapter detects/rebuilds the incompatible virtual table, derives the configured dimension, and falls back when sqlite-vec is unavailable. The original host-crash history is unknown; the old schema failure is documented in the code and commit `43eea9e`. | The selected source creates the current `node_id` vec table and contains dimension/daemon guards (`233b75684025656cde46bf4a2af9bca416ef5145`, `394d6cffe308ba106df8db750248f1ff272bb814`). It does not prove migration of every legacy adapter-created table. | **Retain.** Current migration tests cover old/new schema, mixed dimensions, persistence, and rollback. The provider's profile path guard and neutral fallback remain Hermes responsibilities until a tested upstream migration contract replaces them. |
-| Local consolidation engine [`sleep_refactor.py`](https://github.com/magnus919/hermes-cashew/blob/b14d7b013ac0e95314f78cca6cacfef202a30654/plugins/memory/cashew/sleep_refactor.py) (candidate discovery, cross-links, connected-component dedup, rewiring, GC, permanence, orphan embedding) | The adapter needed a scheduled, bounded sleep path with edge caps, source filtering, advisory locking, and profile-scoped persistence. The history records the implementation and fixes but does not establish a single original upstream failure for every phase. | An earlier candidate added the shorter upstream `core/sleep.py` and later permanence, timestamp, embedding, and vector fixes (`c7ddfc6`, `550ae97`, `3fe1436`, `15a28a9`). Its capped pending-batch defect was subsequently fixed by upstream PR 136 (`ac090ce7`), which is included in the currently selected composite `fcb4919`. | **Removed.** [sleep_adapter.py](../plugins/memory/cashew/sleep_adapter.py) remains the Hermes coordination boundary and delegates to `core.sleep.run_sleep_cycle`. The repository-wide census found only the transition module, its compatibility test, documentation, and stale tooling entries; supported cron, benchmark, package, and flat-loader paths already import `sleep_adapter`. Consolidation safety contracts continue to regress the repaired upstream behavior. |
+| Local consolidation engine [`sleep_refactor.py`](https://github.com/magnus919/hermes-cashew/blob/b14d7b013ac0e95314f78cca6cacfef202a30654/plugins/memory/cashew/sleep_refactor.py) (candidate discovery, cross-links, connected-component dedup, rewiring, GC, permanence, orphan embedding) | The adapter needed a scheduled, bounded sleep path with edge caps, source filtering, advisory locking, and profile-scoped persistence. The history records the implementation and fixes but does not establish a single original upstream failure for every phase. | An earlier candidate added the shorter upstream `core/sleep.py` and later permanence, timestamp, embedding, and vector fixes (`c7ddfc6`, `550ae97`, `3fe1436`, `15a28a9`). Upstream PR 136 fixed the capped pending-batch defect; the prior composite selected `ac090ce7` from that PR. | **Removed.** [sleep_adapter.py](../plugins/memory/cashew/sleep_adapter.py) remains the Hermes coordination boundary and delegates to `core.sleep.run_sleep_cycle`. The repository-wide census found only the transition module, its compatibility test, documentation, and stale tooling entries; supported cron, benchmark, package, and flat-loader paths already import `sleep_adapter`. Consolidation safety contracts continue to regress the repaired upstream behavior. |
 | Keyword fallback [`_keyword_search`](https://github.com/magnus919/hermes-cashew/blob/b14d7b013ac0e95314f78cca6cacfef202a30654/plugins/memory/cashew/__init__.py#L1900-L1950) and neutral retrieval fallback around [`retrieve_recursive_bfs`](https://github.com/magnus919/hermes-cashew/blob/b14d7b013ac0e95314f78cca6cacfef202a30654/plugins/memory/cashew/__init__.py#L1580-L1810) | Recall must remain usable when sqlite-vec, an embedding model, or an upstream retrieval call is unavailable. The fallback is an availability safeguard, not a second ranking engine. | Upstream retrieval remains the engine owner; upstream does not provide this Hermes failure-isolation contract. | **Retain as adapter responsibility.** Current retrieval and tool-boundary tests cover truthful status, context correctness, bounded work, and deterministic fallback. |
 | Hermes-specific result enrichment and access accounting [`_enrich_results` / `_update_access_metrics`](https://github.com/magnus919/hermes-cashew/blob/b14d7b013ac0e95314f78cca6cacfef202a30654/plugins/memory/cashew/__init__.py#L1081-L1157) | Cashew retrieval returns engine-shaped rows; Hermes needs stable context formatting and profile/session access updates. | No upstream replacement is implied: this is integration behavior. | **Retain.** Keep tests at the provider boundary; do not move it into Cashew engine code. |
 | Pre-compression node insert in [`_insert_pre_compression_insight`](../plugins/memory/cashew/__init__.py) | The hook persists already-extracted insights without another model call or new edges. | Tags use the public `core.db.set_node_tags` API with an explicit commit under the profile admission. Its separate transaction preserves the already-committed node if tags fail: that item does not count as a successful write, and later items still run. | **Retain private insert.** Only replace it with a public insert that preserves node identity and does not run extraction or linking. [Hook tests](../tests/test_on_pre_compress.py) cover durable tags, rollback, and embedding invocation. |
@@ -331,8 +337,9 @@ sleep implementation.
 
 ## Candidate evaluation
 
-Evaluate one trusted canonical Cashew source archive before proposing a pin
-change. Supply its independently verified digest and full commit ID. The
+Evaluate one trusted Cashew source archive before proposing a pin change.
+Prefer canonical upstream; a composite needs an explicit source exception.
+Supply the independently verified digest and full commit ID. The
 checker never fetches an archive. It executes candidate Python after checking
 the digest, any Git archive commit header, and the sleep and repair signatures.
 Use a disposable directory outside this checkout, `~/.hermes`, and `HERMES_HOME`.
@@ -357,7 +364,7 @@ including durable cron. Installed-host CI belongs to #267 and
 `integration/run_pinned_host.py`.
 
 To rebuild the current composite, use the recorded full archive for
-`fcb4919ac37144bfbeb822eaafc668a4bdceb791` with the matching production
+`544cff507137eb69193b45689a5ba1f40f7a853d` with the matching production
 verifier and run both commands from the checkout.
 
 ```bash
@@ -371,7 +378,10 @@ RFC 1952 gzip header (`1f 8b 08 00 00 00 00 00 02 13`: `FLG=0`, `MTIME=0`,
 `XFL=2`, `OS=19`), avoiding `gzip.compress(..., mtime=0)` header drift across
 Python versions (`OS=255` on Python 3.10 vs host OS on Python 3.12+).
 
-Verified prior-pin rebuild evidence for the composite archive
+The selected archive produces 26 bundled source files and a pristine snapshot
+with SHA-256 `aae9294bdf5786a40baf3e50a7648a60714e815c7de5ad067ec33d97795d29f1`.
+
+Historical rebuild evidence for the prior composite archive
 `fcb4919ac37144bfbeb822eaafc668a4bdceb791.tar.gz`
 (`sha256=23765a473ab550db86856fd4b8f0a011d6046196f2e87ebb263a752e8d114db3`):
 

@@ -46,8 +46,8 @@ def test_bundled_provenance_and_import_only_relocation() -> None:
     from plugins.memory.cashew._vendor.verify import verify
 
     manifest = verify()
-    assert manifest["commit"] == "fcb4919ac37144bfbeb822eaafc668a4bdceb791"
-    assert len(manifest["files"]) == 25
+    assert manifest["commit"] == "544cff507137eb69193b45689a5ba1f40f7a853d"
+    assert len(manifest["files"]) == 26
 
 
 @pytest.mark.parametrize(

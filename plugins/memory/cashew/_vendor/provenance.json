@@ -1,7 +1,7 @@
 {
-  "archive_sha256": "23765a473ab550db86856fd4b8f0a011d6046196f2e87ebb263a752e8d114db3",
-  "archive_url": "https://github.com/magnus919/true/archive/fcb4919ac37144bfbeb822eaafc668a4bdceb791.tar.gz",
-  "commit": "fcb4919ac37144bfbeb822eaafc668a4bdceb791",
+  "archive_sha256": "e51caf207ed1feeddd4c8d4162d2246830e45d3ec3d893abe83206b57191f8c5",
+  "archive_url": "https://github.com/magnus919/true/archive/544cff507137eb69193b45689a5ba1f40f7a853d.tar.gz",
+  "commit": "544cff507137eb69193b45689a5ba1f40f7a853d",
   "files": {
     "core/__init__.py": {
       "runtime_sha256": "0abe563bfc07c89ec4e0cc07b785aedefc97f145b3bb4988a67880b82422dd03",
@@ -19,33 +19,37 @@
       "runtime_sha256": "4503b926535345e5be87b9ca45d650f77f2e6c873ab31e828c2d654838da0fc7",
       "upstream_sha256": "4503b926535345e5be87b9ca45d650f77f2e6c873ab31e828c2d654838da0fc7"
     },
+    "core/current_recall.py": {
+      "runtime_sha256": "092615524cc4c890379b33b55bff767c4b634c33b0634632721bc1418f78ec57",
+      "upstream_sha256": "092615524cc4c890379b33b55bff767c4b634c33b0634632721bc1418f78ec57"
+    },
     "core/daemon.py": {
-      "runtime_sha256": "fffdae881bcb732fd8020dccecf939344590b6ca62c2fae8b5d31636a7ea2afc",
-      "upstream_sha256": "fffdae881bcb732fd8020dccecf939344590b6ca62c2fae8b5d31636a7ea2afc"
+      "runtime_sha256": "57d6882300c89ae19bca869f5bfc4391908b8c0df564a401c9b73e2c15e22ee2",
+      "upstream_sha256": "57d6882300c89ae19bca869f5bfc4391908b8c0df564a401c9b73e2c15e22ee2"
     },
     "core/db.py": {
-      "runtime_sha256": "41285bdc147172b23acd3d8eb89d134de2d47e1307bae7aca3e33ce065d6560d",
-      "upstream_sha256": "69d50b0af5df7e7db13e191583b02dbbc00ed11901b321d2f47fbc5b151cb80f"
+      "runtime_sha256": "b85693b1548ff8d77fc6103a7c1e3a43958e190fa992a42ff57c613cb89c2cee",
+      "upstream_sha256": "db6ff071096341be3ccd7695a7532e522c4328133b0bdffdf1010f5881485c43"
     },
     "core/decay.py": {
       "runtime_sha256": "46cd0698e8550adb2740472f26d482a0f6be470d739a84fa69427720b335b745",
       "upstream_sha256": "46cd0698e8550adb2740472f26d482a0f6be470d739a84fa69427720b335b745"
     },
     "core/decay_audit.py": {
-      "runtime_sha256": "47bb95e78378a9d78ac68ab6529424148cff8f6e3ab8ace4a60ce9a85c21417b",
-      "upstream_sha256": "47bb95e78378a9d78ac68ab6529424148cff8f6e3ab8ace4a60ce9a85c21417b"
+      "runtime_sha256": "b211d6eff51f18d8df7834e2275a7daa9054bbcabc4f0c49f65e8952d9cbb484",
+      "upstream_sha256": "b211d6eff51f18d8df7834e2275a7daa9054bbcabc4f0c49f65e8952d9cbb484"
     },
     "core/embedding_cache.py": {
       "runtime_sha256": "f6152539704d6577f37979369375133bdef947f311bb8114c90c3ae3d0875159",
       "upstream_sha256": "f6152539704d6577f37979369375133bdef947f311bb8114c90c3ae3d0875159"
     },
     "core/embedding_service.py": {
-      "runtime_sha256": "1c1ee0ce2cb0cd2586a4d04a962c567127b49618efd4011d974e61c2df90cc0d",
-      "upstream_sha256": "1c1ee0ce2cb0cd2586a4d04a962c567127b49618efd4011d974e61c2df90cc0d"
+      "runtime_sha256": "38a4e1d4fce4941455d6426b0d9c1e716524c60ecdb9f238cef78a11470a37ad",
+      "upstream_sha256": "38a4e1d4fce4941455d6426b0d9c1e716524c60ecdb9f238cef78a11470a37ad"
     },
     "core/embeddings.py": {
-      "runtime_sha256": "eb3831d32b5070eda013533976a1cc415abd0c91766edf163dccc984dc82e801",
-      "upstream_sha256": "eb3831d32b5070eda013533976a1cc415abd0c91766edf163dccc984dc82e801"
+      "runtime_sha256": "f3bc76883ef08aa8258f322804a34648175c4349f61c9c0f8d89317dab767898",
+      "upstream_sha256": "f3bc76883ef08aa8258f322804a34648175c4349f61c9c0f8d89317dab767898"
     },
     "core/export.py": {
       "runtime_sha256": "f18feec0cab32177d8ad2f9b2a8bdb45cd7ed57d78437c01b805b267746da6d6",
@@ -80,16 +84,16 @@
       "upstream_sha256": "1dc47636d3ec1fcfe60d6374dcb03eab3fe4477414de385a2fabd3f2965f140c"
     },
     "core/retrieval.py": {
-      "runtime_sha256": "a8ac144d9172d5b7a5105d519f9bdcc725e380974429c052629e301da1075a6d",
-      "upstream_sha256": "a8ac144d9172d5b7a5105d519f9bdcc725e380974429c052629e301da1075a6d"
+      "runtime_sha256": "331e8190d263d3bb75317142a6d5478367d6aa2b4338e007fc7952f210a6bda5",
+      "upstream_sha256": "331e8190d263d3bb75317142a6d5478367d6aa2b4338e007fc7952f210a6bda5"
     },
     "core/session.py": {
-      "runtime_sha256": "fd2a0a8b5dd8f9fc3e76aa5a7bdc78597e0d65557fc8403efd4ebca678dbc655",
-      "upstream_sha256": "0ce60cc63adf4fb7136581aee722bb10e9a344e556b6fb98f4d46855d53c36cd"
+      "runtime_sha256": "0f8715372795a5be4f3113fbba9ed26e61ceb692f3da1ef912f071e4a1c8149d",
+      "upstream_sha256": "7eb2b2b0df7d02b925b204f1efbf4da21c2389e8d28e3e8a9d7ffdc232471c92"
     },
     "core/sleep.py": {
-      "runtime_sha256": "7022b6a763f9176959f7b209c76404c999f11f1ed0b841a6bfed158fdfe40f03",
-      "upstream_sha256": "2d8cd35ee2ce45f6b2eb3eb4dc1396ab6e157711c0a7eadfbf5e4afe6823b7db"
+      "runtime_sha256": "2e4a0fa828db51ba24f2e18b2d9e12a2510c3236d63a1e613e40467f58ccd6ea",
+      "upstream_sha256": "18db2ae340c0ca86f4195882917bd3ce8a74387bbf363ea0efafd4acfa110d74"
     },
     "core/stats.py": {
       "runtime_sha256": "282327e17cd7a9aaff9eedc2cf19bc26227d3ad4c05bcb12ff3750cfbc4c25d7",
@@ -105,7 +109,7 @@
     }
   },
   "license_sha256": "8f713dc86b956eb075e2e1cb50aebbb166594d89cd26ac2b6f9c1c9737dfca26",
-  "pristine_sha256": "017a81f3a23c6d3195c3d6b1096d35bb2e83f2ebc069a7853d49a465cf0f568c",
+  "pristine_sha256": "aae9294bdf5786a40baf3e50a7648a60714e815c7de5ad067ec33d97795d29f1",
   "relocation": "relative intra-engine imports; remove migration CLI sys.path bootstrap",
-  "tree": "29d97fb93c7998c97be0da8f19b90c6523f9d1e9"
+  "tree": "94f632e252bf4a9cbbc553e366861cbdfe124ff2"
 }

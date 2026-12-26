@@ -37,7 +37,7 @@ import numpy as np
 logger = logging.getLogger("cashew.sleep")
 
 from .config import get_db_path, config, DEFAULT_EMBEDDING_MODEL
-from .decay_audit import log_decay_event, gc_decay_audit, ensure_decay_audit_schema
+from .decay_audit import log_decay_event, ensure_decay_audit_schema
 
 # ── module-level defaults (tunable) ──────────────────────────────────────
 
@@ -57,6 +57,7 @@ ORPHANS_PER_BATCH     = 100    # conservative caller-facing encode batch
 GC_K_NODES            = 50     # random sample size for garbage collection
 GC_THRESHOLD          = 0.0    # fitness below this → collectable (config overrides)
 GC_ACCESS_FLOOR       = 3      # nodes retrieved at least this often are never GC'd
+PINNED                = 2      # permanent value for a manually pinned node
 DEFAULT_SLEEP_LOG_PATH = "./data/sleep_log.json"
 
 # ── Temporal-anchor detection (preserved from upstream) ──────────────────
@@ -181,7 +182,7 @@ def _load_embedding_matrix(
             if np.any(np.isnan(vec)) or np.any(np.isinf(vec)):
                 bad += 1
                 continue
-            if np.allclose(vec, 0):
+            if not np.any(vec):
                 bad += 1
                 continue
             if len(vec) != expected_dim:
@@ -532,6 +533,7 @@ def _batch_cross_links(
             original_counts = [1 if repaired else 0 for _, _, repaired in pending_pairs]
             if final_counts == [2] * len(pending_pairs):
                 apply_pending()
+                return True
             elif final_counts != original_counts:
                 publish_progress(uncertain=True)
                 raise
@@ -643,45 +645,50 @@ def _batch_cross_links(
 def _merge_cluster(
     conn: sqlite3.Connection, cluster_ids: List[str],
 ) -> Optional[str]:
-    """Merge a cluster of near-duplicate nodes into the keeper.
+    """Collapse equivalent source records into an existing, unmodified keeper.
 
-    Keeper: a permanent node always wins so duplicates collapse into it;
-    otherwise highest access_count, tiebreak oldest timestamp. Rewires loser
-    edges onto the keeper, then decays the losers.
-
-    A permanent loser (only possible when the keeper is itself permanent, i.e.
-    two permanent duplicates) is absorbed: its permanent flag is cleared before
-    it is decayed, so the memory survives in the permanent keeper and no
-    permanent node is ever left decayed. The graph keeps no duplicate branches.
+    An automatically permanent loser is absorbed into a permanent keeper and
+    loses its flag before decay. A cluster with multiple manually pinned nodes
+    is left unchanged rather than choosing which explicit pin to keep.
     """
     if len(cluster_ids) < 2:
         return None
+    ph = ",".join("?" * len(cluster_ids))
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(thought_nodes)")}
+    referent_col = "referent_time" if "referent_time" in columns else "NULL"
+    source_fields = ", ".join(
+        column if column in columns else "NULL"
+        for column in ("source_file", "domain", "tags", "mood_state", "metadata")
+    )
 
-    # permanent >= 1 covers both auto-promoted (1) and manually-pinned (2).
-    perm = {
-        r[0] for r in conn.execute(
-            "SELECT id FROM thought_nodes WHERE id IN ({}) AND permanent >= 1".format(
-                ",".join("?" * len(cluster_ids))
-            ),
-            cluster_ids,
-        ).fetchall()
-    }
-
-    keeper = conn.execute(
-        "SELECT id FROM thought_nodes WHERE id IN ({}) "
+    rows = conn.execute(
+        f"SELECT id, content, node_type, timestamp, {referent_col}, "
+        f"COALESCE(permanent, 0), {source_fields} "
+        f"FROM thought_nodes WHERE id IN ({ph}) AND COALESCE(decayed, 0)=0 "
         "ORDER BY COALESCE(permanent, 0) DESC, COALESCE(access_count, 0) DESC, "
-        "COALESCE(timestamp, '9999') ASC LIMIT 1".format(
-            ",".join("?" * len(cluster_ids))
-        ),
+        "COALESCE(timestamp, '') DESC, id",
         cluster_ids,
-    ).fetchone()
-    if not keeper:
+    ).fetchall()
+    if len(rows) != len(set(cluster_ids)):
+        return None
+    if sum(row[5] == PINNED for row in rows) > 1:
         return None
 
-    keeper_id = keeper[0]
-    losers = [n for n in cluster_ids if n != keeper_id]
-    if not losers:
+    keeper_id = rows[0][0]
+    # Similarity nominates a cluster; it does not prove that texts, source
+    # metadata, or events are interchangeable. Keep the whole cluster on doubt.
+    def source_record(row):
+        return (row[1], row[2], row[4], row[4] if row[4] is not None else row[3], *row[6:])
+
+    if (
+        (rows[0][1] or "").lstrip().startswith(_COMPLETED_PREFIX)
+        or any(row[5] == PINNED for row in rows[1:])
+        or any(source_record(row) != source_record(rows[0]) for row in rows[1:])
+    ):
         return None
+    # permanent >= 1 covers both auto-promoted (1) and manually-pinned (2).
+    perm = {r[0] for r in rows if r[5] >= 1}
+    losers = [r[0] for r in rows[1:]]
     loser_set = set(losers)
     lp = ",".join("?" * len(losers))
 
@@ -721,10 +728,13 @@ def _merge_cluster(
 
     # Audit each loser before decaying so the row records why it went.
     for lid in losers:
+        meta = {}
+        if lid in perm:
+            meta["absorbed_permanent"] = True
         log_decay_event(
             conn, lid, "dedup_loser",
             related_nodes={"keeper": keeper_id},
-            metadata={"absorbed_permanent": True} if lid in perm else None,
+            metadata=meta or None,
         )
     conn.execute(
         "UPDATE thought_nodes SET decayed=1 WHERE id IN ({})".format(lp),
@@ -735,8 +745,12 @@ def _merge_cluster(
 
 def _run_dedup(
     conn: sqlite3.Connection, ids: List[str], dedup_pairs: np.ndarray,
+    model_fn=None, reembed: bool = False, progress: Optional[dict] = None,
 ) -> dict:
-    """Build dedup graph, extract connected components, merge each."""
+    """Collapse equivalent source records without rewriting memory text.
+
+    ``reembed`` and ``model_fn`` are accepted for compatibility but unused.
+    """
     stats = {"components": 0, "nodes_merged": 0}
     if len(dedup_pairs) == 0:
         return stats
@@ -747,6 +761,16 @@ def _run_dedup(
         n1, n2 = ids[int(i)], ids[int(j)]
         adj[n1].add(n2)
         adj[n2].add(n1)
+
+    # Do not let a higher-ranked neighbor absorb a valid completion record.
+    # Removing only the record keeps ordinary duplicate candidates eligible.
+    for nid, content in conn.execute(
+        "SELECT id, content FROM thought_nodes "
+        "WHERE (decayed IS NULL OR decayed = 0) AND content LIKE 'Completed:%'"
+    ):
+        if nid in adj and _closing_ids(content):
+            for neighbor in adj.pop(nid):
+                adj[neighbor].discard(nid)
 
     # Bron-Kerbosch maximal clique enumeration
     # Connected-components clustering is deliberately avoided here —
@@ -781,14 +805,20 @@ def _run_dedup(
 
     logger.info("sleep: %d dedup components to merge", len(components))
 
+    def commit_dedup():
+        conn.commit()
+        if progress is not None:
+            progress.update(
+                dedup_components=stats["components"],
+                dedup_nodes_merged=stats["nodes_merged"],
+            )
+
     for comp in components:
         result = _merge_cluster(conn, comp)
         if result:
             stats["components"] += 1
             stats["nodes_merged"] += len(comp) - 1
-
-    if stats["components"] > 0:
-        conn.commit()
+            commit_dedup()
 
     logger.info(
         "sleep: dedup %d components merged, %d nodes decayed",
@@ -797,16 +827,128 @@ def _run_dedup(
     return stats
 
 
+# ── Phase 3b: close completed TODOs ──────────────────────────────────────
+
+_COMPLETED_PREFIX = "Completed:"
+_NODE_ID = r"[0-9a-f]{12}"
+_NODE_ID_RE = re.compile(_NODE_ID)
+_ID_LIST = rf"{_NODE_ID}(?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+){_NODE_ID})*"
+_COMPLETION_RECORD_RE = re.compile(
+    r"(?:(?i:also)[ \t]+|(?:(?i:i|we)[ \t]+)?"
+    r"(?i:closed|completed|deployed|done|finished|fixed|implemented|merged|"
+    r"released|renewed|resolved|shipped|updated)[ \t]+(?:(?i:commitments?)[ \t]+)?)?"
+    rf"(?P<targets>\({_ID_LIST}\)|{_ID_LIST})"
+    rf"(?:(?:\.[ \t]+(?i:still tracked:)|[ \t]+[-\u2014][ \t]+(?i:see))[ \t]+"
+    rf"(?P<references>{_ID_LIST}))?\.?",
+)
+
+
+def _closing_ids(content: str) -> List[str]:
+    """Parse a complete explicit record, not an affirmative-looking substring."""
+    if not content.startswith(_COMPLETED_PREFIX):
+        return []
+    record = _COMPLETION_RECORD_RE.fullmatch(content[len(_COMPLETED_PREFIX):].strip())
+    if record is None:
+        return []
+    closing_ids = list(dict.fromkeys(_NODE_ID_RE.findall(record["targets"])))
+    if set(_NODE_ID_RE.findall(record["references"] or "")).intersection(closing_ids):
+        return []
+    return closing_ids
+
+
+def _close_completed_todos(
+    conn: sqlite3.Connection, *, dry_run: bool = False
+) -> List[Tuple[str, str]]:
+    """Decay commitment nodes cited by ID in a live explicit ``Completed:`` record.
+
+    A cited node must be a live, explicitly unpinned commitment, not a
+    ``Completed:`` note. Closure revokes automatic permanence.
+    Returns the (completion_id, decayed_id) pairs. Idempotent: a decayed
+    node is never selected again. ``dry_run`` reports without writing.
+    """
+    completions = conn.execute(
+        "SELECT id, content FROM thought_nodes "
+        "WHERE (decayed IS NULL OR decayed = 0) AND content LIKE 'Completed:%' "
+        # Core promotion can change the dream's type, but not its source.
+        "AND node_type != 'dream' AND COALESCE(source_file, '') != 'sleep_protocol'"
+    ).fetchall()
+
+    pairs: List[Tuple[str, str]] = []
+    seen: Set[str] = set()
+    for cid, content in completions:
+        for tid in _closing_ids(content):
+            if tid == cid or tid in seen:
+                continue
+            row = conn.execute(
+                "SELECT content, node_type, decayed, permanent "
+                "FROM thought_nodes WHERE id = ?",
+                (tid,),
+            ).fetchone()
+            if row is None:
+                continue
+            t_content, t_type, t_decayed, t_permanent = row
+            if t_decayed or t_permanent not in (None, 0, 1) or t_type != "commitment":
+                continue
+            if (t_content or "").lstrip().startswith(_COMPLETED_PREFIX):
+                continue
+            if not dry_run:
+                changed = conn.execute(
+                    "UPDATE thought_nodes SET decayed=1, permanent=0 "
+                    "WHERE id=? AND content=? AND node_type='commitment' "
+                    "AND COALESCE(decayed, 0)=0 AND COALESCE(permanent, 0) IN (0, 1)",
+                    (tid, t_content),
+                )
+                if changed.rowcount != 1:
+                    continue
+                log_decay_event(conn, tid, "completed_todo", related_nodes={"completion_id": cid})
+            seen.add(tid)
+            pairs.append((cid, tid))
+            logger.info("sleep: completed TODO %s -> %s %s",
+                        cid, "would decay" if dry_run else "decayed", tid)
+
+    if pairs and not dry_run:
+        conn.commit()
+    logger.info(
+        "sleep: %s %d completed TODOs",
+        "would decay" if dry_run else "decayed", len(pairs),
+    )
+    return pairs
+
+
+def close_completed_todos(
+    db_path: Optional[str] = None, dry_run: bool = False
+) -> List[Tuple[str, str]]:
+    """Run the completed-TODO closure on its own (see Phase 3b)."""
+    conn = sqlite3.connect(db_path or get_db_path())
+    conn.execute("PRAGMA busy_timeout = 5000")
+    try:
+        if not dry_run:
+            ensure_decay_audit_schema(conn)
+        return _close_completed_todos(conn, dry_run=dry_run)
+    finally:
+        conn.close()
+
+
 # ── Phase 4: node metrics ────────────────────────────────────────────────
 
 
 def _compute_metrics(conn: sqlite3.Connection) -> Dict[str, dict]:
-    """Compute branching factor + cross-link count for all active nodes."""
+    """Compute branching factor + cross-link count for all active nodes.
+
+    Branching counts a node's distinct neighbors in either direction.
+    Extraction writes one row from the older similar node to the new one,
+    so counting only rows where the node is the parent left every new
+    node at fitness 0 (collectable on its first sleep) while crediting
+    its older neighbors. Links have no direction anywhere else.
+    """
     t0 = time.perf_counter()
     rows = conn.execute(
         "SELECT tn.id, "
-        "  (SELECT COUNT(*) FROM derivation_edges "
-        "   WHERE parent_id = tn.id) AS branching, "
+        "  (SELECT COUNT(*) FROM ("
+        "     SELECT child_id FROM derivation_edges WHERE parent_id = tn.id"
+        "     UNION"
+        "     SELECT parent_id FROM derivation_edges WHERE child_id = tn.id"
+        "   )) AS branching, "
         "  (SELECT COUNT(*) FROM derivation_edges "
         "   WHERE (parent_id = tn.id OR child_id = tn.id)"
         "     AND reasoning LIKE '%cross_link%') AS cross_links "
@@ -973,17 +1115,21 @@ def _evaluate_permanence(conn: sqlite3.Connection, access_threshold: int = 10) -
 
 
 def _promote_core_memories(conn: sqlite3.Connection, metrics: Dict[str, dict]) -> dict:
-    """Top √N nodes by fitness become core_memory + permanent."""
+    """Rank core memories by fitness without changing explicit pins."""
     if not metrics:
         return {"promoted": 0, "demoted": 0}
 
-    curr = {
-        r[0] for r in conn.execute(
-            "SELECT id FROM thought_nodes WHERE node_type='core_memory'"
-        ).fetchall()
-    }
+    typed_ids = conn.execute(
+        "SELECT id, node_type FROM thought_nodes WHERE node_type IN ('core_memory', 'commitment')"
+    ).fetchall()
+    curr = {nid for nid, node_type in typed_ids if node_type == "core_memory"}
+    commitments = {nid for nid, node_type in typed_ids if node_type == "commitment"}
 
-    ranked = sorted(metrics.items(), key=lambda x: x[1]["fitness"], reverse=True)
+    # Relabeling an open commitment would remove its completion identity.
+    ranked = sorted(
+        (item for item in metrics.items() if item[0] not in commitments),
+        key=lambda x: x[1]["fitness"], reverse=True,
+    )
     target = int(math.sqrt(len(metrics)))
     should_be = {nid for nid, _ in ranked[:target]}
     promoted = should_be - curr
@@ -996,9 +1142,10 @@ def _promote_core_memories(conn: sqlite3.Connection, metrics: Dict[str, dict]) -
             # (metrics are computed pre-GC, and Phase 5 may have just decayed it),
             # and permanent=1 on a decayed node breaks the permanence invariant
             # (validate_permanence_integrity: permanent_but_decayed must be 0).
-            f"UPDATE thought_nodes SET node_type='core_memory', permanent=1 "
+            "UPDATE thought_nodes SET node_type='core_memory', "
+            "permanent=CASE WHEN permanent=? THEN permanent ELSE 1 END "
             f"WHERE id IN ({pp}) AND (decayed IS NULL OR decayed = 0)",
-            list(promoted),
+            [PINNED, *promoted],
         )
 
     conn.execute(
@@ -1010,9 +1157,11 @@ def _promote_core_memories(conn: sqlite3.Connection, metrics: Dict[str, dict]) -
     if demoted:
         dp = ",".join("?" * len(demoted))
         conn.execute(
-            f"UPDATE thought_nodes SET node_type='derived' "
+            # Demotion revokes automatic permanence, not an explicit pin.
+            "UPDATE thought_nodes SET node_type='derived', "
+            "permanent=CASE WHEN permanent=? THEN permanent ELSE 0 END "
             f"WHERE id IN ({dp}) AND node_type != 'seed'",
-            list(demoted),
+            [PINNED, *demoted],
         )
 
     conn.commit()
@@ -1295,8 +1444,9 @@ def _embed_orphans(
 ) -> int:
     """Embed active orphans through the caller-owned ``encode`` client.
 
-    The client is injected so sleep never constructs a model or selects a
-    device. Inference happens one bounded batch at a time before its write
+    This helper never constructs a model or selects a device; the entry point
+    supplies the default backend or injected client. Inference happens one
+    bounded batch at a time before its write
     transaction. Each node is dual-written under a savepoint; a loaded vec
     index that rejects a write rolls back the ordinary row as well.
     """
@@ -1512,7 +1662,7 @@ def _embed_orphans(
                         raise ValueError("embedding_shape_mismatch")
                     vectors = [np.asarray(item, dtype=np.float32) for item in array]
                     if any(
-                        not np.all(np.isfinite(vec)) or np.allclose(vec, 0)
+                        not np.all(np.isfinite(vec)) or not np.any(vec)
                         for vec in vectors
                     ):
                         raise ValueError("embedding_invalid")
@@ -1548,7 +1698,7 @@ def _embed_orphans(
                         if (
                             len(vec) != expected
                             or not np.all(np.isfinite(vec))
-                            or np.allclose(vec, 0)
+                            or not np.any(vec)
                         ):
                             raise ValueError("embedding_invalid")
                     except (TypeError, ValueError, BufferError):
@@ -1625,8 +1775,8 @@ def _empty_sleep_result(
         "cross_links_repaired": 0, "cross_links_skipped": 0,
         "cross_link_directed_rows": 0, "cross_link_capped": False,
         "cross_link_same_source_skipped": 0, "dedup_candidates": 0,
-        "dedup_components": 0, "dedup_nodes_merged": 0,
-        "nodes_gc_decayed": 0, "nodes_made_permanent": 0,
+        "dedup_components": 0, "dedup_nodes_merged": 0, "dedup_llm_merges": 0,
+        "nodes_gc_decayed": 0, "todos_closed": 0, "nodes_made_permanent": 0,
         "core_promoted": 0, "core_demoted": 0, "orphans_embedded": 0,
         "orphan_write_failed": 0, "orphan_vec_unavailable": 0,
         "vec_rows_compacted": 0, "dream_id": None, "dream_pending": False,
@@ -1655,6 +1805,7 @@ def run_sleep_cycle(
     embedding_client=None,
     embedding_model: Optional[str] = None,
     expected_dimension: Optional[int] = None,
+    auto_embed: bool = True,
     journal_policy: str = "manage",
     orphan_limit: Optional[int] = None,
     orphan_batch_size: int = ORPHANS_PER_BATCH,
@@ -1676,6 +1827,7 @@ def run_sleep_cycle(
         lifecycle hooks.
     model_fn : callable or None
         LLM callable for dream generation.  ``None`` = skip dreams.
+        Deduplication never calls it or rewrites source memory text.
     background_dream : bool
         When True, Phase 8 (dream) and Phase 9 (orphan embedding) run in a
         daemon thread instead of blocking the caller.
@@ -1684,6 +1836,10 @@ def run_sleep_cycle(
     cross_source_only : bool
         When True, only cross-link pairs from different ``source_file``
         values (reduces same-source noise).
+    auto_embed : bool
+        Lazily use the configured local encoder when no client is supplied.
+        Set False to forbid automatic model loading. An injected client never
+        falls back to a local encoder, even when it fails.
     orphan_limit : Optional[int]
         Maximum orphan rows examined across both repair passes. ``None`` keeps
         the historical behavior of repairing every eligible orphan.
@@ -1703,6 +1859,8 @@ def run_sleep_cycle(
         if db_path is None:
             db_path = get_db_path()
 
+        if not isinstance(auto_embed, bool):
+            return _empty_sleep_result("rejected", "invalid_auto_embed")
         if journal_policy not in {"manage", "preserve"}:
             return _empty_sleep_result("rejected", "invalid_journal_policy")
         if limit is not None and (not isinstance(limit, int) or limit < 0):
@@ -1744,6 +1902,15 @@ def run_sleep_cycle(
         if all(supplied_embedding) and profile is not None:
             if profile.dim != expected_dimension:
                 return _empty_sleep_result("rejected", "embedding_dimension_mismatch")
+        if not any(supplied_embedding) and auto_embed:
+            from .config import get_embedding_model
+            from .embedding_service import LocalBackend
+
+            embedding_model = get_embedding_model()
+            expected_dimension = profile.dim
+            # LocalBackend loads its model only on encode: empty cycles and
+            # vector-index repairs from stored rows do not load a model.
+            embedding_client = LocalBackend(embedding_model)
         conn = sqlite3.connect(db_path)
         conn.execute("PRAGMA busy_timeout = 5000")
         if journal_policy == "manage":
@@ -1869,11 +2036,11 @@ def run_sleep_cycle(
         # Phase 3: dedup
         dedup_stats = {"components": 0, "nodes_merged": 0}
         if len(dedup_pairs) > 0:
-            dedup_stats = _run_dedup(conn, valid_ids, dedup_pairs)
-        progress.update({
-            "dedup_components": dedup_stats.get("components", 0),
-            "dedup_nodes_merged": dedup_stats.get("nodes_merged", 0),
-        })
+            dedup_stats = _run_dedup(conn, valid_ids, dedup_pairs, progress=progress)
+
+        # Phase 3b: close TODOs cited by a Completed: node
+        todos_closed = len(_close_completed_todos(conn))
+        progress["todos_closed"] = todos_closed
 
         # Phase 4: metrics
         metrics = _compute_metrics(conn)
@@ -1953,24 +2120,6 @@ def run_sleep_cycle(
         conn.close()
         elapsed = round(time.perf_counter() - t_start, 1)
 
-        # Decay-audit GC (one-shot per cycle)
-        audit_conn = None
-        try:
-            audit_conn = sqlite3.connect(db_path)
-            audit_conn.execute("PRAGMA busy_timeout = 5000")
-            if journal_policy == "manage":
-                _set_wal(audit_conn)
-            ensure_decay_audit_schema(audit_conn)
-            audit_pruned = gc_decay_audit(audit_conn, retention_days=7)
-            audit_conn.commit()
-            if audit_pruned:
-                logger.info("sleep: decay-audit GC pruned %d rows", audit_pruned)
-        except Exception as e:
-            logger.warning("sleep: decay-audit GC failed: %s", e)
-        finally:
-            if audit_conn is not None:
-                audit_conn.close()
-
         # Vec-index compaction (one-shot per cycle): decay never touched the vec
         # index, so prune rows for nodes decayed this cycle (and any backlog) to
         # keep the fast search path in sync with the live graph.
@@ -1991,7 +2140,7 @@ def run_sleep_cycle(
             dream_generation = "failed"
         phase_committed = bool(
             cross_stats.get("created", 0) or cross_stats.get("repaired", 0)
-            or dedup_stats.get("nodes_merged", 0) or gc_count
+            or dedup_stats.get("nodes_merged", 0) or todos_closed or gc_count
             or perm_stats.get("nodes_promoted", 0) or core_stats.get("promoted", 0)
             or core_stats.get("demoted", 0)
             or orphans
@@ -2027,7 +2176,9 @@ def run_sleep_cycle(
             "cross_link_capped": cross_stats.get("capped", False),
             "dedup_components": dedup_stats["components"],
             "dedup_nodes_merged": dedup_stats["nodes_merged"],
+            "dedup_llm_merges": 0,
             "nodes_gc_decayed": gc_count,
+            "todos_closed": todos_closed,
             "vec_rows_compacted": vec_compacted,
             "nodes_made_permanent": perm_stats.get("nodes_promoted", 0),
             "core_promoted": core_stats.get("promoted", 0),
@@ -2187,6 +2338,7 @@ class SleepProtocol:
             embedding_client=kwargs.get("embedding_client"),
             embedding_model=kwargs.get("embedding_model"),
             expected_dimension=kwargs.get("expected_dimension"),
+            auto_embed=kwargs.get("auto_embed", True),
             journal_policy=kwargs.get("journal_policy", "manage"),
             orphan_limit=kwargs.get("orphan_limit"),
             orphan_batch_size=kwargs.get("orphan_batch_size", ORPHANS_PER_BATCH),
@@ -2199,6 +2351,7 @@ class SleepProtocol:
             "permanence_stats": {},
             "dream_nodes_created": 1 if result.get("dream_id") else 0,
             "nodes_decayed": result.get("nodes_gc_decayed", 0),
+            "todos_closed": result.get("todos_closed", 0),
             "core_promotions": result.get("core_promoted", 0),
             "core_demotions": result.get("core_demoted", 0),
             "clusters_found": 0,
@@ -2238,17 +2391,29 @@ class SleepProtocol:
 
 def main():
     parser = argparse.ArgumentParser(description="Cashew Sleep Protocol")
-    parser.add_argument("command", choices=["run", "status"], help="Command to run")
+    parser.add_argument("command", choices=["run", "status", "close-todos"],
+                        help="Command to run")
     parser.add_argument("--frequency", type=int, default=10, help="Sleep every N thoughts")
     parser.add_argument("--gc-nodes", type=int, default=20, help="Nodes to consider for GC")
     parser.add_argument("--limit", type=int, default=None,
                         help="Max nodes to process (work cap). Default: process all.")
     parser.add_argument("--background-dream", action="store_true",
                         help="Run dream phase in daemon thread")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="close-todos: report pairs without writing")
+    parser.add_argument("--db", default=None, help="Database path")
 
     args = parser.parse_args()
 
-    protocol = SleepProtocol()
+    if args.command == "close-todos":
+        pairs = close_completed_todos(args.db, dry_run=args.dry_run)
+        for cid, tid in pairs:
+            print(f"{cid} -> {tid}")
+        verb = "would decay" if args.dry_run else "decayed"
+        print(f"{verb} {len(pairs)} completed TODOs")
+        return 0
+
+    protocol = SleepProtocol(args.db)
     protocol.sleep_frequency = args.frequency
 
     if args.command == "run":

@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 import plugins.memory.cashew.integrity as integrity
+from plugins.memory.cashew._vendor.core import integrity as upstream_integrity
 from plugins.memory.cashew.integrity import (
     apply_integrity_repairs,
     audit_integrity,
@@ -856,6 +857,82 @@ def test_operator_apply_rolls_back_when_declared_repair_fails_verification(
         assert conn.execute(
             "SELECT COUNT(*) FROM embeddings WHERE node_id='ghost'"
         ).fetchone() == (1,)
+
+
+@pytest.mark.parametrize("outer_rollback", ["succeeds", "raises", "leaves_open"])
+def test_operator_apply_never_commits_uncertain_savepoint_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outer_rollback: str
+) -> None:
+    path = tmp_path / "brain.db"
+    _create_profile(path)
+    ghost = ("ghost", struct.pack("<4f", 1, 0, 0, 0), "model-a", "now")
+    with sqlite3.connect(path) as conn:
+        conn.execute("INSERT INTO embeddings VALUES (?, ?, ?, ?)", ghost)
+    real_connect = sqlite3.connect
+    transactions = []
+
+    class ObservedConnection(sqlite3.Connection):
+        def commit(self) -> None:
+            transactions.append("commit")
+            super().commit()
+
+        def rollback(self) -> None:
+            assert self.in_transaction
+            assert self.execute("SELECT * FROM embeddings").fetchall() == []
+            transactions.append("rollback")
+            if outer_rollback == "raises":
+                raise sqlite3.OperationalError("injected outer rollback failure")
+            if outer_rollback == "succeeds":
+                super().rollback()
+
+    def selected_connect(database, *args, **kwargs):
+        if str(database) == str(path) and not kwargs.get("uri"):
+            kwargs["factory"] = ObservedConnection
+        return real_connect(database, *args, **kwargs)
+
+    def fail_savepoint(_conn, _name):
+        raise sqlite3.OperationalError("injected savepoint failure")
+
+    monkeypatch.setattr(integrity.sqlite3, "connect", selected_connect)
+    monkeypatch.setattr(upstream_integrity, "_release_savepoint", fail_savepoint)
+    monkeypatch.setattr(upstream_integrity, "_rollback_savepoint", fail_savepoint)
+
+    report = apply_integrity_repairs(
+        path,
+        confirm=True,
+        actions={"remove_orphan_embeddings"},
+        require_vec_parity=False,
+    )
+
+    assert transactions == ["rollback"]
+    assert report["status"] == "unavailable"
+    repair = report["repair"]
+    assert repair["status"] == "partial"
+    assert repair["mutation_uncertain"] is True
+    assert repair["failures"]["savepoint_release_failed"] == 1
+    assert repair["failures"]["savepoint_rollback_failed"] == 1
+    if outer_rollback == "succeeds":
+        assert report["reason"] == "upstream_mutation_uncertain"
+        assert report["rolled_back"] is True
+        assert report["committed"] is False
+        assert report["mutated"] is False
+        assert not report.get("mutation_uncertain")
+        assert not report.get("recovery_required")
+    else:
+        assert report["reason"] == "operator_rollback_unverified"
+        assert report["rolled_back"] is False
+        assert report["committed"] is None
+        assert report["mutated"] is None
+        assert report["mutation_uncertain"] is True
+        assert report["recovery_required"] is True
+    assert report["backup"]["verified"] is True
+    for db_file in (path, Path(report["backup"]["path"])):
+        reopened = real_connect(db_file)
+        try:
+            assert reopened.execute("SELECT * FROM embeddings").fetchall() == [ghost]
+            assert reopened.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        finally:
+            reopened.close()
 
 
 def test_postcommit_verification_failure_reports_durable_uncertain_change(

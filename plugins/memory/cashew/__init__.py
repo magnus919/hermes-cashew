@@ -24,6 +24,7 @@ from .admission import (
     admit_operation,
     current_admission,
 )
+from .current_recall import trusted_recall_kwargs
 from .embedding import (
     DEFAULT_EMBEDDING_DEVICE,
     normalize_embedding_device,
@@ -1464,7 +1465,13 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
             )
             rows = cursor.fetchall()
             cols = [col[0] for col in cursor.description]
-            return [dict(zip(cols, row)) for row in rows]
+            nodes = [dict(zip(cols, row)) for row in rows]
+            by_id = {node["id"]: node for node in nodes}
+            return [
+                by_id[node_id]
+                for node_id in dict.fromkeys(node_ids)
+                if node_id in by_id
+            ]
         finally:
             conn.close()
 
@@ -2307,6 +2314,7 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
             requested_session = str(kwargs.get("session_id") or self._session_id)
             ledger = self._outcomes
             generation = self._health_generation
+            home = self._hermes_home
             identity = self._prefetch_request_identity(
                 session_id=requested_session,
                 generation=self._prefetch_generation,
@@ -2326,7 +2334,7 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
             # Consume the snapshot before doing any potentially slow retrieval.
             # Shutdown may clear the live cache while this call continues.
             self._warm_cache.clear()
-        # A blank query is never allowed to match every cached cue.
+        warm_context = None
         if query.strip() and warm_cache:
             query_lower = query.lower()
             for cue, warm_result in warm_cache:
@@ -2339,12 +2347,10 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                         len(cue),
                         len(query),
                     )
-                    context = self._format_context(
+                    warm_context = self._format_context(
                         copy.deepcopy(list(warm_result.nodes[: identity.recall_limit]))
                     )
-                    return self._publish_prefetch_context(
-                        context, db_path, ledger, generation
-                    )
+                    break
                 cue_words = set(w for w in cue_lower.split() if len(w) > 3)
                 query_words = set(w for w in query_lower.split() if len(w) > 3)
                 if len(cue_words & query_words) >= 2:
@@ -2353,16 +2359,26 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                         len(cue),
                         len(query),
                     )
-                    context = self._format_context(
+                    warm_context = self._format_context(
                         copy.deepcopy(list(warm_result.nodes[: identity.recall_limit]))
                     )
-                    return self._publish_prefetch_context(
-                        context, db_path, ledger, generation
-                    )
-            logger.info(
-                "prefetch warm cache MISS (%d cue(s) in cache) — falling through to cold retrieval",
-                len(warm_cache),
-            )
+                    break
+            if warm_context is None:
+                logger.info(
+                    "prefetch warm cache MISS (%d cue(s) in cache) — falling through to cold retrieval",
+                    len(warm_cache),
+                )
+        if warm_context is not None:
+            try:
+                probe = identity_ready and trusted_recall_kwargs(
+                    home, db_path, query, warm_probe=True
+                )
+            except Exception:
+                probe = False
+            if not probe:
+                return self._publish_prefetch_context(
+                    warm_context, db_path, ledger, generation
+                )
         if not identity_ready:
             try:
                 return self._format_context(
@@ -2388,67 +2404,97 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
         ) as _span:
             vector_failed = False
             keyword_failed = False
+            context = None
             try:
                 with self._operation_admission() as admission:
-                    # Admission can wait while this instance is stopped and
-                    # initialized again, even against the same profile.
+                    reviewed = trusted_recall_kwargs(
+                        home, db_path, query, warm_probe=warm_context is not None
+                    )
                     with self._sync_state_lock:
-                        if not self._outcome_current_locked(ledger, generation):
+                        if self._db_path != db_path or not self._outcome_current_locked(
+                            ledger, generation
+                        ):
                             return ""
                     if admission.graph_path != db_path.resolve(strict=False):
                         return ""
-                    try:
-                        results = _retrieve_with_embedding_wait(
-                            db_path=str(db_path),
-                            query=query,
-                            top_k=max_nodes,
-                            domain=domain,
-                            tags=[tag] if tag else None,
-                            exclude_tags=exclude_tags,
-                        )
-                    except Exception:
-                        vector_failed = True
-                        results = None
-                        logger.debug(
-                            "upstream retrieval failed, falling back to keyword",
-                            exc_info=True,
-                        )
-                    if results:
-                        node_ids = [r.node_id for r in results]
-                        self._validate_runtime_identity(admission)
-                        # Keep the original graph/cache token through
-                        # enrichment, metrics, and publication.
-                        nodes = self._enrich_results(node_ids, db_path=str(db_path))
-                        self._update_access_metrics(node_ids, db_path=db_path)
-                        self._validate_runtime_identity(admission)
-                        return self._format_context(nodes)
-                    try:
-                        nodes = self._keyword_search(
-                            query,
-                            max_nodes,
-                            domain,
-                            tag,
-                            exclude_tags,
-                            db_path=db_path,
-                        )
-                    except Exception:
-                        keyword_failed = True
-                        raise
-                    if nodes:
-                        if vector_failed:
-                            self._mark_health_if_current(
-                                ledger,
-                                generation,
-                                "degraded",
-                                "vector_unavailable",
-                                fallback="keyword",
+                    results = None
+                    if warm_context is None or reviewed:
+                        try:
+                            results = _retrieve_with_embedding_wait(
+                                db_path=str(db_path),
+                                query=query,
+                                top_k=max_nodes,
+                                domain=domain,
+                                tags=[tag] if tag else None,
+                                exclude_tags=exclude_tags,
+                                **reviewed,
                             )
-                        self._update_access_metrics(
-                            [n["id"] for n in nodes], db_path=db_path
-                        )
-                        self._validate_runtime_identity(admission)
-                        return self._format_context(nodes)
+                        except Exception:
+                            vector_failed = True
+                            logger.debug(
+                                "upstream retrieval failed, falling back to keyword",
+                                exc_info=True,
+                            )
+                    # A syntactically valid file is not evidence of a verified
+                    # leader. Keep ordinary warm results and their no-touch path.
+                    if warm_context is None or (
+                        results
+                        and getattr(results[0], "current_recall_verified", False)
+                    ):
+                        warm_context = None
+                        if results:
+                            node_ids = [r.node_id for r in results]
+                            self._validate_runtime_identity(admission)
+                            # Keep the original graph/cache token through
+                            # enrichment, metrics, and publication.
+                            nodes = self._enrich_results(node_ids, db_path=str(db_path))
+                        else:
+                            try:
+                                nodes = self._keyword_search(
+                                    query,
+                                    max_nodes,
+                                    domain,
+                                    tag,
+                                    exclude_tags,
+                                    db_path=db_path,
+                                )
+                            except Exception:
+                                keyword_failed = True
+                                raise
+                            node_ids = [n["id"] for n in nodes]
+                        if results or nodes:
+                            with self._sync_state_lock:
+                                if (
+                                    self._db_path != db_path
+                                    or not self._outcome_current_locked(
+                                        ledger, generation
+                                    )
+                                ):
+                                    return ""
+                            if vector_failed:
+                                self._mark_health_if_current(
+                                    ledger,
+                                    generation,
+                                    "degraded",
+                                    "vector_unavailable",
+                                    fallback="keyword",
+                                )
+                            self._update_access_metrics(node_ids, db_path=db_path)
+                            self._validate_runtime_identity(admission)
+                            context = self._format_context(nodes)
+                if warm_context is not None:
+                    return self._publish_prefetch_context(
+                        warm_context, db_path, ledger, generation
+                    )
+                if context is not None:
+                    return self._publish_prefetch_context(
+                        context, db_path, ledger, generation
+                    )
             except Exception:
+                if warm_context is not None:
+                    return self._publish_prefetch_context(
+                        warm_context, db_path, ledger, generation
+                    )
                 if not keyword_failed:
                     vector_failed = True
                 logger.warning(
@@ -2896,6 +2942,7 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                     generation = self._health_generation
                     identity_ready = self._embedding_identity_ready
                     db_path = self._db_path
+                    home = self._hermes_home
             if config is None:
                 return build_error_envelope(query=query)
 
@@ -2934,6 +2981,13 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                             if not runtime_is_current():
                                 return build_error_envelope(query=query)
                             graph_path = admission.graph_path
+                            if db_path is None or graph_path != db_path.resolve(
+                                strict=False
+                            ):
+                                return build_error_envelope(query=query)
+                            reviewed = trusted_recall_kwargs(home, graph_path, query)
+                            if not runtime_is_current():
+                                return build_error_envelope(query=query)
                             try:
                                 results = _retrieve_with_embedding_wait(
                                     db_path=str(graph_path),
@@ -2942,6 +2996,7 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                                     domain=domain,
                                     tags=[tag] if tag else None,
                                     exclude_tags=exclude_tags,
+                                    **reviewed,
                                 )
                             except Exception:
                                 vector_failed = True

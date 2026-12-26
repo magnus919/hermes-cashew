@@ -152,3 +152,119 @@ old symlink workaround, stops it cleanly, removes the disposable workaround,
 and verifies that the candidate retains the graph and configuration using the
 bundled engine. This checks the switch between owner-managed environments, not
 the package resolver's in-place update transaction.
+
+
+## Managed Hermes 1.1.0 release lane
+
+The older lane above stays in CI. This separate lane invokes the actual
+Hermes package manager, including dependency admission, against exact commits.
+Dispatch **Managed Hermes qualification** on `main` with the full commit SHA
+at the selected ref. The run must use that commit for both the workflow and
+the tested checkout. A stock PASS needs no approval, but still records the
+full findings fingerprint. Each CAUTION needs its own unedited maintainer
+approval on the [canonical release tracker](https://github.com/magnus919/hermes-cashew/issues/272)
+for the exact commit, Hermes revision, operation, and findings fingerprint.
+The diagnostic CLI flag does not count. DANGEROUS and unknown classifications
+remain blocking.
+
+Separate ephemeral jobs scan the three exact source trees, verify the six
+operation admissions, and run the managed lifecycle. Only the approval and
+terminal verdict jobs receive the read-only GitHub token. The runtime job
+matches a fresh stock scan and unforced preflight before each operation and
+checks expiration before using an approval. The terminal **Managed release
+verdict** verifies the runtime evidence and rechecks the same approvals for
+edits, expiry, and revocation before uploading `managed-admission-<run>-<attempt>`.
+Keep the runtime evidence and admission artifact with the release evidence.
+A missing or failed verdict is a release HOLD. After a failed attempt, rerun
+all jobs. Rerunning only failed jobs cannot reuse an earlier attempt's scans,
+approvals or runtime evidence.
+
+Use a disposable UNIX machine/runner, Python 3.14 and a fresh host-only
+environment. Do not install Cashew into that interpreter yourself.
+
+```sh
+git clone --depth 1 --branch v1.1.0 \
+  https://github.com/NousResearch/hermes-agent.git "$HOST_SOURCE"
+test "$(git -C "$HOST_SOURCE" rev-parse HEAD)" = \
+  064c0c9df2d1df27a813b5978bcd11fd757dcb2d
+UV_PROJECT_ENVIRONMENT="$HOST_SOURCE/.venv" \
+  uv sync --frozen --no-dev --no-install-project --python 3.14 --project "$HOST_SOURCE"
+git fetch origin tag v0.10.3
+"$HOST_SOURCE/.venv/bin/python" integration/run_managed_host.py \
+  --hermes-source "$HOST_SOURCE" --plugin-source "$CANDIDATE_GIT" \
+  --candidate "$CANDIDATE_SHA" --transition-seeded-legacy-cron \
+  --migration-probe "$CANDIDATE_GIT/integration/storage_migration_scenarios.py"
+```
+
+Supply absolute paths and fetch the three commit objects into the candidate
+repository first. Keep the tagged checkout as a pristine template: the runner
+clones it locally for each scenario so Hermes' generated script and bytecode
+caches do not carry over to another scenario or invocation. The template may
+contain the frozen `.venv/` but not unrelated ignored or untracked files.
+Runtime phases use the interpreter selected by Hermes PM
+and model fixtures, not a preinstalled plugin or an injected Hermes checkout.
+Lifecycle, auxiliary, and storage probe processes check Hermes imports against
+the committed PM workspace before running the probe.
+The package manager may access the package index to resolve requirements.
+Model downloads and real credentials are not needed. Temporary profiles and
+backup artifacts are discarded when the process exits unless
+`--evidence-dir /absolute/new-directory` is supplied to retain the synthetic
+pre-upgrade archive and the candidate database image before restore.
+
+The default invocation fails closed on scanner warnings requiring approval.
+Review the actual findings for each exact revision. After explicit approval,
+repeat `--accept-reviewed-caution <full-sha>` for the reviewed revisions only.
+This uses the stock command's confirmation flag and leaves scanning enabled.
+A DANGEROUS result remains blocking. Do not carry approval forward to a
+different SHA. A run using CAUTION consent can inform diagnosis, but cannot
+pass the release verdict.
+
+Hermes also requires `--force` to replace an already-installed pin. Before
+using it for replacement, the lane verifies that the old plugin tree has
+no local changes and logs a stock unforced install of the exact replacement
+revision in a separate profile with no activation or dependency installation.
+A replacement cannot proceed unless the unforced preflight reports stock PASS
+or the exact CAUTION bound to its current operation and verified approval.
+
+The cases are:
+
+- **Fresh:** exact managed candidate install, memory setup, tool dispatch,
+  a new durable turn, restart, script-only cron, inactive-profile no-op,
+  and scoped auxiliary fallback.
+- **Tracking:** unpinned install of the first index-only bundled revision
+  (`602b27c75a92dcfa649a97ab34eff94d88e71c89`), then real
+  `hermes plugins update cashew` via a local Git remote. The earlier
+  catalog revision `d89e59e` used a direct URL dependency and is not this
+  qualified baseline. This is not a Marketplace re-pin or bare-name install.
+- **Recovery:** exact prior tag v0.10.3
+  (`e1100f80045591046213b8ee7d4c738935f44b29`), full backup, pinned candidate
+  replacement, then disable memory, reinstall the exact prior pin, and import.
+  `--transition-seeded-legacy-cron` exercises the [explicit operator
+  transition](../docs/cron-upgrade.md#migrate-an-unmarked-sleep-job) on the
+  one known job this isolated lane created. The runner verifies the trusted
+  prior script, backup, and the candidate's in-process provider and reconciler
+  origins before editing that exact ID, then checks job
+  identity, cadence, next run, enabled state, and script bytes across restore.
+  Hermes backs up the plugin files but not their `.git/` directory. Restore the
+  matching code first, with memory off, so import cannot overwrite the
+  checkout with mixed-revision files. v0.10.3 is off the
+  candidate's main history, so `git pull --ff-only` is not the documented
+  route for that transition. Verify custom settings, recall and cron ID across
+  upgrade and restore.
+
+For release evidence supply `--migration-probe /absolute/probe.py`. The same
+managed interpreter runs the script as `--phase seed --profile <home>` before
+the full backup and as `--phase verify --profile <copy>` on a disposable
+copy of the upgraded profile. The runner requires the seeded custom graph in
+the stock backup and compares its nodes, edges, ordinary/native vectors, and
+prior metadata against the seeded graph. It moves the live custom graph aside
+before stock import, then checks the restored graph and runs the probe's
+read-only `--phase verify-restored` on that original profile. Each phase must
+emit its exact storage receipts; an exit of zero is not sufficient. The probe
+owns its model fixture and migration assertions. The basic managed lane alone
+cannot make the migration, upstream
+sleep outcomes, concurrent profile/session isolation, or native wheel gates
+green. Record those against the same exact release candidate separately.
+
+See [host compatibility boundaries](../docs/hermes-compatibility.md) for the
+supported API surface, private seams, and unqualified modes.

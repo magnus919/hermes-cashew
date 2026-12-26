@@ -1,0 +1,181 @@
+name: Managed Hermes qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Full candidate commit SHA (must match the selected main ref)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CANDIDATE: ${{ inputs.candidate }}
+  HOST_REVISION: 064c0c9df2d1df27a813b5978bcd11fd757dcb2d
+  PREVIOUS: e1100f80045591046213b8ee7d4c738935f44b29
+  TRACKING_BASE: 602b27c75a92dcfa649a97ab34eff94d88e71c89
+  HF_HUB_OFFLINE: "1"
+  TRANSFORMERS_OFFLINE: "1"
+  HF_DATASETS_OFFLINE: "1"
+
+jobs:
+  scan:
+    name: Exact stock Hermes scans
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Require the exact canonical main dispatch
+        run: |
+          [[ "$GITHUB_REPOSITORY" == magnus919/hermes-cashew && "$GITHUB_REF" == refs/heads/main &&
+             "$CANDIDATE" =~ ^[0-9a-f]{40}$ && "$CANDIDATE" == "$GITHUB_SHA" ]]
+      - &checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - &python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14.9"
+      - &hermes
+        name: Prepare frozen Hermes-only bootstrap environment
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse 'v0.10.3^{commit}')" = "$PREVIOUS"
+          git cat-file -e "$TRACKING_BASE^{commit}"
+          HOST_SOURCE="$RUNNER_TEMP/hermes-1.1.0"
+          git clone --depth 1 --branch v1.1.0 \
+            https://github.com/NousResearch/hermes-agent.git "$HOST_SOURCE"
+          test "$(git -C "$HOST_SOURCE" rev-parse HEAD)" = "$HOST_REVISION"
+          python -m pip install uv==0.11.18
+          UV_PROJECT_ENVIRONMENT="$HOST_SOURCE/.venv" uv sync \
+            --frozen --no-dev --no-install-project --project "$HOST_SOURCE" --python 3.14.9
+      - name: Scan unchanged candidate and baseline trees
+        run: |
+          HOST_SOURCE="$RUNNER_TEMP/hermes-1.1.0"
+          "$HOST_SOURCE/.venv/bin/python" integration/run_managed_host.py \
+            --hermes-source "$HOST_SOURCE" --candidate "$CANDIDATE" \
+            --scan-evidence "$RUNNER_TEMP/scans.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: managed-stock-scans-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/scans.json
+          if-no-files-found: error
+
+  approvals:
+    name: Verify six operation admissions
+    needs: scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - *checkout
+      - *python
+      - &read_scans
+        uses: actions/download-artifact@v8
+        with:
+          name: managed-stock-scans-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/stock-scans
+      - name: Verify canonical approval without loading Hermes or Cashew
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -B integration/managed_evidence.py approve --candidate "$CANDIDATE" \
+            --scans "$RUNNER_TEMP/stock-scans/scans.json" \
+            --output "$RUNNER_TEMP/approvals.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: managed-verified-approvals-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/approvals.json
+          if-no-files-found: error
+
+  managed-hermes:
+    name: Managed Hermes 1.1.0
+    needs: approvals
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - *checkout
+      - *python
+      - &read_approvals
+        uses: actions/download-artifact@v8
+        with:
+          name: managed-verified-approvals-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verified-approvals
+      - *hermes
+      - name: Require fresh, tracking, and pinned migration and recovery
+        run: |
+          HOST_SOURCE="$RUNNER_TEMP/hermes-1.1.0"
+          LOG="$RUNNER_TEMP/managed-hermes.log"
+          EVIDENCE="$RUNNER_TEMP/managed-hermes-evidence"
+          PROBE="$GITHUB_WORKSPACE/integration/storage_migration_scenarios.py"
+          test -f "$PROBE"
+          "$HOST_SOURCE/.venv/bin/python" integration/run_managed_host.py \
+            --hermes-source "$HOST_SOURCE" --candidate "$CANDIDATE" \
+            --scenario all --transition-seeded-legacy-cron \
+            --migration-probe "$PROBE" --evidence-dir "$EVIDENCE" \
+            --verified-approvals "$RUNNER_TEMP/verified-approvals/approvals.json" \
+            2>&1 | tee "$LOG"
+          mv "$LOG" "$EVIDENCE/managed-hermes.log"
+          (
+            cd "$EVIDENCE"
+            sha256sum runtime-admission.json managed-hermes.log before-upgrade.zip \
+              candidate-before-restore.db > SHA256SUMS
+          )
+      - name: Preserve exact candidate runtime evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: managed-hermes-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/managed-hermes-evidence
+          if-no-files-found: error
+
+  verdict:
+    name: Managed release verdict
+    if: always()
+    needs: [scan, approvals, managed-hermes]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - name: Require all managed jobs to pass
+        env:
+          SCAN_RESULT: ${{ needs.scan.result }}
+          APPROVAL_RESULT: ${{ needs.approvals.result }}
+          MANAGED_RESULT: ${{ needs.managed-hermes.result }}
+        run: |
+          [[ "$SCAN_RESULT" == success && "$APPROVAL_RESULT" == success &&
+             "$MANAGED_RESULT" == success ]]
+      - *checkout
+      - *python
+      - *read_scans
+      - *read_approvals
+      - uses: actions/download-artifact@v8
+        with:
+          name: managed-hermes-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/managed-hermes-evidence
+      - name: Recheck runtime evidence and canonical approvals
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -B integration/managed_evidence.py verdict --candidate "$CANDIDATE" \
+            --scans "$RUNNER_TEMP/stock-scans/scans.json" \
+            --approvals "$RUNNER_TEMP/verified-approvals/approvals.json" \
+            --runtime "$RUNNER_TEMP/managed-hermes-evidence" \
+            --output "$RUNNER_TEMP/managed-admission.json"
+      - name: Preserve final managed admission attestations
+        uses: actions/upload-artifact@v7
+        with:
+          name: managed-admission-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/managed-admission.json
+          if-no-files-found: error

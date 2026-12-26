@@ -90,6 +90,7 @@ The module split makes that ownership concrete:
 
 | Module | Owner and reason |
 | --- | --- |
+| [`storage.py`](../plugins/memory/cashew/storage.py) | Hermes profile journal policy, stored graph and cache identity, backup-backed embedding migration, and legacy vec compatibility. The provider acquires the exclusive graph-before-cache admission through persisted identity publication, then decides runtime readiness and starts workers. Cashew owns the engine schema and re-embedding algorithms. |
 | [`sleep_adapter.py`](../plugins/memory/cashew/sleep_adapter.py) | Hermes coordination: profile admission, maintenance lease, journal policy, and embedding-worker handoff around upstream `core.sleep`. |
 | [`embedding_compat.py`](../plugins/memory/cashew/embedding_compat.py) | Pinned compatibility boundary: generation-scoped service/cache facades and the explicit upstream singleton assignments listed below. |
 | [`config.py`](../plugins/memory/cashew/config.py) and [`tools.py`](../plugins/memory/cashew/tools.py) | Hermes configuration, auxiliary-role resolution, and tool envelopes. |
@@ -100,9 +101,9 @@ The module split makes that ownership concrete:
 A repository-wide census of private upstream attribute access and private
 imports found the following retained seams. `embedding_compat.py` exports
 `UPSTREAM_COMPATIBILITY_SHIMS`, covering
-`core.config.config.embedding_model`,
+`core.config.get_embedding_model`,
 `core.embedding_service._default_service`, and
-`core.embedding_service._KNOWN_DIMS[model]`. The pre-compress hook also calls
+`core.embedding_service._KNOWN_DIMS`. The pre-compress hook also calls
 `core.session._create_node` and `core.session._set_node_tags` because the pinned
 source has no public write-and-tag API. The matrix below links their provenance,
 regression coverage, and retirement conditions.
@@ -117,6 +118,50 @@ private seams are diagnostic-only: the runtime
 [`test_sleep_benchmark.py`](../tests/test_sleep_benchmark.py); retire or revise
 its instrumentation when a pinned upstream change renames those phases or
 provides a public timing hook.
+
+### Embedding model binding
+
+Hermes keeps the configured model identifier; it does not adopt upstream's
+ambient configuration or silently replace an unsupported model. The bundled
+upstream defaults to `thenlper/gte-large` and has measured similarity
+calibration for that model and MiniLM (including its alias).
+`model_profiles.get_profile()` rejects uncalibrated models; that API is
+distinct from `EmbeddingService`, which can encode other models. Its
+known-dimension map is not a list of models supported by every graph
+operation. The Hermes adapter preserves existing configured choices, checks
+dimensions in the profile's encoder child, and does not use an in-process
+model to probe them. An unverified graph identity stays keyword-only. Model
+identity and dimension are separate migration checks: matching dimensions
+alone do not make two models' vectors compatible.
+
+The upstream public `EmbeddingService(model, cache, daemon, local)`
+constructor accepts all four injected dependencies. That covers encoding and
+the cache, but does not make ordinary graph operations take an explicit
+service. The provider starts the child, verifies its response and opens the
+profile cache before calling `publish_embedding_binding()`. Failed child or
+cache startup and rejected owners publish nothing. The adapter installs a
+stable router in each bundled runtime, not a last-started-session singleton.
+Graph bootstrap and ordinary graph operations use the service identified by
+the current graph/cache admission token. The token must match the worker
+generation, model, dimension, and cache identity. Closed or stale tokens
+cannot reach another session's worker even when both use the same model and
+SQLite policy has disabled the cache. Resetting the singleton to `None` on
+shutdown would let upstream construct its normal in-process fallback.
+
+| Retained write | Readers in the bundled engine | Remove only when |
+| --- | --- | --- |
+| `config.get_embedding_model` | The adapter routes the accessor rather than mutating `config.embedding_model`. The accessor feeds model calibration (`model_profiles.get_active_profile`, including session link/think thresholds and sleep defaults), and `embedding_service._resolve_default_model()` feeds the vector dimension and migration helpers. | Those consumers use the owning operation's explicit model, with retrieval, write/think and migration tests against the exact pin. |
+| `embedding_service._default_service` | The convenience `embed` and `embed_np` wrappers, `embeddings.embed_nodes` and `expected_embedding_dim`, and `permanence._expected_embedding_dim` read it. Retrieval and session writes ultimately go through these helpers. | The engine accepts the profile-owned service or vectors on every route, including cache hits, child failure, and stale descendants after closing. |
+| `embedding_service._KNOWN_DIMS` | `resolve_embedding_dim` reads the map for `embeddings._current_embedding_dim` (vec schema and mismatch checks) and `scripts.migrate_embeddings` (detection and rebuilding). The router returns the admitted child's negotiated dimension; without it an unknown model falls through to a local model probe. | The engine takes the negotiated dimension explicitly for all those paths and does not probe a model in the Hermes process. |
+
+The Hermes sleep adapter passes its embedding client, model and dimension
+explicitly. The pinned upstream sleep module still reads the active model
+profile at import time and in no-client calls. The canonical source review at
+`1bb7ae654` found no
+embedding service, cache, database, or model configuration changes relative to
+this bundle; the candidate's sleep `auto_embed` default is a separate change
+that requires an explicit no-client check. Unmerged upstream calibration and
+retrieval proposals are not part of this contract.
 
 ## Workaround and compatibility inventory
 
@@ -135,9 +180,33 @@ and delegates to upstream only after explicit confirmation.
 Rows below are updated where that changes their status; historical evidence
 references are unchanged.
 
+The current [profile storage boundary](../plugins/memory/cashew/storage.py)
+retains Hermes' migration safeguards. A present model or dimension match
+does not prove a legacy index is usable: check exact ordinary float32 lengths
+and compare active ordinary and vec rows by ID and bytes when sqlite-vec is
+loadable. If the original node text can authorize re-embedding, prefer the
+pinned engine's migration under the exclusive graph/cache admission. Otherwise
+keep the original rows and expose keyword-only recall, including when the only
+surviving vector is an indexed row with no usable source. Already-decayed
+nodes are not candidates for re-embedding. The rebuild keeps their graph and
+decay audit history, while a unique SQLite snapshot of committed pages retains
+their original vectors and any committed WAL data. The latest pinned GC audit
+can explain a canonical vec row left behind after hard GC, but an unowned
+canonical row is otherwise ambiguous. A rowid-only index may be rebuilt only
+when all its vectors have byte-identical copies in the ordinary store. Failed
+postconditions restore the verified snapshot.
+
+The [storage parity tests](../tests/test_storage_migration_parity.py) cover
+malformed ordinary blobs, stale and legacy vec rows, unavailable source text,
+pinned decay history, restart idempotency, and repeated backup creation.
+The managed Hermes [migration probe](../integration/storage_migration_scenarios.py)
+seeds a separate synthetic graph under the previous release, then tests the
+installed candidate on disposable copies. It checks the actual restored custom
+graph read-only, independently of the candidate's profile and default graph.
+
 | Surface and evidence in `b14d7b0` | Original symptom / current responsibility | Upstream replacement and status | Decision, retirement prerequisite, and required regression |
 | --- | --- | --- | --- |
-| [`embedding_compat.py`](../plugins/memory/cashew/embedding_compat.py) and provider binding | The released Cashew 1.2.1 artifact exposes model-name and dimension globals but no supported provider device injection. The adapter must select the configured model, force safe CPU fallback, and prevent one Hermes profile/session from inheriting another's backend state. The historical device/host-crash cause is not recovered; the protection is observable in the compatibility module and its tests. | The selected source still constructs `SentenceTransformer` without a device parameter; commit `394d6cffe308ba106df8db750248f1ff272bb814` only guards daemon dimension mismatch. No replacement contract exists. | **Retain.** The compatibility facade is now isolated by integration responsibility, while the three upstream shim assignments stay in the provider binding path. Replace only after a released upstream model/device contract proves CPU fallback, model dimension, daemon mismatch, and two-profile isolation in tests. Preserve rollback to the patched path. |
+| [`embedding_compat.py`](../plugins/memory/cashew/embedding_compat.py) and provider binding | The adapter must select the configured model, retain safe CPU fallback, and prevent one Hermes profile/session from inheriting another's backend state. | The selected source accepts injected service dependencies but does not expose that service to ordinary graph operations. Commit `394d6cffe308ba106df8db750248f1ff272bb814` only guards daemon dimension mismatch. | **Retain.** See [embedding model binding](#embedding-model-binding) for the readers, ordering, and individual removal criteria. |
 | Embedding-dimension and `vec_embeddings` migration/create in [`__init__.py`](https://github.com/magnus919/hermes-cashew/blob/b14d7b013ac0e95314f78cca6cacfef202a30654/plugins/memory/cashew/__init__.py#L821-L1080) | Older brains can contain the rowid-shaped vec schema or vectors from a previous model dimension. The adapter detects/rebuilds the incompatible virtual table, derives the configured dimension, and falls back when sqlite-vec is unavailable. The original host-crash history is unknown; the old schema failure is documented in the code and commit `43eea9e`. | The selected source creates the current `node_id` vec table and contains dimension/daemon guards (`233b75684025656cde46bf4a2af9bca416ef5145`, `394d6cffe308ba106df8db750248f1ff272bb814`). It does not prove migration of every legacy adapter-created table. | **Retain.** Current migration tests cover old/new schema, mixed dimensions, persistence, and rollback. The provider's profile path guard and neutral fallback remain Hermes responsibilities until a tested upstream migration contract replaces them. |
 | Local consolidation engine [`sleep_refactor.py`](https://github.com/magnus919/hermes-cashew/blob/b14d7b013ac0e95314f78cca6cacfef202a30654/plugins/memory/cashew/sleep_refactor.py) (candidate discovery, cross-links, connected-component dedup, rewiring, GC, permanence, orphan embedding) | The adapter needed a scheduled, bounded sleep path with edge caps, source filtering, advisory locking, and profile-scoped persistence. The history records the implementation and fixes but does not establish a single original upstream failure for every phase. | An earlier candidate added the shorter upstream `core/sleep.py` and later permanence, timestamp, embedding, and vector fixes (`c7ddfc6`, `550ae97`, `3fe1436`, `15a28a9`). Its capped pending-batch defect was subsequently fixed by upstream PR 136 (`ac090ce7`), which is included in the currently selected composite `fcb4919`. | **Removed.** [sleep_adapter.py](../plugins/memory/cashew/sleep_adapter.py) remains the Hermes coordination boundary and delegates to `core.sleep.run_sleep_cycle`. The repository-wide census found only the transition module, its compatibility test, documentation, and stale tooling entries; supported cron, benchmark, package, and flat-loader paths already import `sleep_adapter`. Consolidation safety contracts continue to regress the repaired upstream behavior. |
 | Keyword fallback [`_keyword_search`](https://github.com/magnus919/hermes-cashew/blob/b14d7b013ac0e95314f78cca6cacfef202a30654/plugins/memory/cashew/__init__.py#L1900-L1950) and neutral retrieval fallback around [`retrieve_recursive_bfs`](https://github.com/magnus919/hermes-cashew/blob/b14d7b013ac0e95314f78cca6cacfef202a30654/plugins/memory/cashew/__init__.py#L1580-L1810) | Recall must remain usable when sqlite-vec, an embedding model, or an upstream retrieval call is unavailable. The fallback is an availability safeguard, not a second ranking engine. | Upstream retrieval remains the engine owner; upstream does not provide this Hermes failure-isolation contract. | **Retain as adapter responsibility.** Current retrieval and tool-boundary tests cover truthful status, context correctness, bounded work, and deterministic fallback. |

@@ -15,6 +15,10 @@ class OperationAdmissionError(RuntimeError):
     """Operation could not be admitted or its identity was stale."""
 
 
+class OperationAdmissionTimeoutError(OperationAdmissionError):
+    """A contended lease was unavailable within the admission deadline."""
+
+
 class AdmissionLeaseOwner:
     """Transferable owner for the descriptors held by one admission."""
 
@@ -234,5 +238,7 @@ def admit_operation(  # noqa: C901 - bounded two-resource admission state machin
             if owner is None:
                 stack.close()
         if time.monotonic() >= end:
-            raise OperationAdmissionError("operation admission deadline exceeded")
+            raise OperationAdmissionTimeoutError(
+                "operation admission deadline exceeded"
+            )
         time.sleep(min(0.01, max(0.0, end - time.monotonic())))

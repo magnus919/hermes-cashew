@@ -7,7 +7,6 @@ deterministic without replacing persistence with a success stub.
 
 from __future__ import annotations
 
-import importlib.machinery
 import json
 import os
 import select
@@ -18,78 +17,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 from plugins.memory.cashew import CashewMemoryProvider
-
-# The fast suite supports a missing dependency with a core.session stub.
-# These subprocess contracts require the real upstream package instead.  Probe
-# only the top-level package: probing core.context treats a corrupt or partial
-# cashew-brain installation as absent and hides its normal import failure.
-_cashew_spec = importlib.machinery.PathFinder.find_spec("core")
-if _cashew_spec is None:
-    pytest.skip(
-        "cashew-brain is required for real-upstream multiprocess contracts",
-        allow_module_level=True,
-    )
 
 _READY_TIMEOUT = 10
 _EXIT_TIMEOUT = 15
-
-
-_IMPORT_GUARD_RUNNER = r"""
-import importlib.util
-import pathlib
-import runpy
-import sys
-import types
-
-import pytest
-
-repo = pathlib.Path(sys.argv[1])
-fake_root = pathlib.Path(sys.argv[2])
-mode = sys.argv[3]
-sys.modules.pop("core", None)
-
-if mode == "missing":
-    # Keep stdlib locations but hide site-packages after pytest is loaded, so
-    # the installed real core cannot satisfy the test module's probe.
-    sys.path[:] = [str(fake_root), str(repo)] + [
-        path for path in sys.path if "site-packages" not in path
-    ]
-    # Match the shared test fixture's no-dependency compatibility stub.
-    sys.modules["core"] = types.ModuleType("core")
-else:
-    # This package shadows the installed core while installed dependencies
-    # remain available to the module under test.
-    sys.path.insert(0, str(fake_root))
-    (fake_root / "core").mkdir()
-    (fake_root / "core" / "__init__.py").write_text("")
-
-try:
-    namespace = runpy.run_path(repo / "tests" / "test_multiprocess_memory_contracts.py")
-except pytest.skip.Exception:
-    if mode != "missing":
-        raise SystemExit("partial core installation was incorrectly skipped")
-    print("missing-core-skipped")
-    raise SystemExit(0)
-
-if mode == "missing":
-    raise SystemExit("missing core installation was not skipped")
-
-# Execute the generated child source itself.  It imports core.session before
-# any persistence setup, so a partial installation must fail through the
-# normal real-upstream path rather than being treated as optional.
-sys.argv[:] = ["child", str(fake_root / "profile"), "marker", "initialize"]
-try:
-    exec(namespace["_CHILD"], {"__name__": "__main__"})
-except ModuleNotFoundError as exc:
-    if exc.name != "plugins.memory.cashew._vendor.core.session":
-        raise
-    print("partial-core-failed-naturally")
-    raise SystemExit(0)
-raise SystemExit("partial core installation unexpectedly reached child setup")
-"""
 
 
 class _KnownIssue191MissingVecRowError(AssertionError):
@@ -107,11 +38,11 @@ import numpy as np
 os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1")
 import plugins.memory.cashew as cashew_module
 from plugins.memory.cashew import CashewMemoryProvider
+from plugins.memory.cashew._vendor.core import embedding_service, session
 from plugins.memory.cashew._vendor import core
-from plugins.memory.cashew._vendor.core import session as _vendor_session  # noqa: F401
-from plugins.memory.cashew._vendor import core
-from plugins.memory.cashew._vendor.core import embedding_service as _vendor_embedding_service  # noqa: F401
-assert getattr(core.session, "__file__", ""), "real core.session required"
+assert Path(session.__file__).resolve() == (
+    Path(cashew_module.__file__).parent / "_vendor/core/session.py"
+).resolve(), "real vendored core.session required"
 
 home = Path(sys.argv[1]); marker = sys.argv[2]; action = sys.argv[3]
 overlap = Path(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] else None
@@ -138,7 +69,7 @@ class DeterministicEmbeddingService:
         return vectors[0].tolist() if isinstance(text, str) else vectors.tolist()
 
 _embedding_service = DeterministicEmbeddingService()
-core.embedding_service.get_default_service = lambda: _embedding_service
+embedding_service.get_default_service = lambda: _embedding_service
 
 class VerifiedSupervisor:
     def __init__(self, model):
@@ -258,69 +189,76 @@ elif action == "sleep":
     emit("result", result=result)
 
 elif action == "migration":
-    import logging
-
-    supervisor = VerifiedSupervisor("thenlper/gte-small")
-    _embedding_service.model = "thenlper/gte-small"
-    _embedding_service.dim = 384
-    from plugins.memory.cashew._vendor import core
-    from plugins.memory.cashew._vendor.core import config as _vendor_config  # noqa: F401
-    core.config.config.embedding_model = "thenlper/gte-small"
-    core.embedding_service._KNOWN_DIMS["thenlper/gte-small"] = 384
-    core.embedding_service._default_service = _embedding_service
+    from dataclasses import replace
     from plugins.memory.cashew import storage
+    from plugins.memory.cashew._vendor.core.config import config as vendor_config
 
-    migration_records = []
-    class MigrationCapture(logging.Handler):
-        def emit(self, record):
-            if "embedding migration" in record.getMessage():
-                migration_records.append({
-                    "message": record.getMessage(),
-                    "exception": str(record.exc_info[1]) if record.exc_info else "",
-                })
-    capture = MigrationCapture()
-    logging.getLogger("plugins.memory.cashew").addHandler(capture)
+    model = "thenlper/gte-small"
+    _embedding_service.model = model
+    _embedding_service.dim = 384
+    vendor_config.embedding_model = model
+    core.embedding_service._KNOWN_DIMS[model] = 384
+    core.embedding_service._default_service = _embedding_service
+
+    load_config = cashew_module.load_config
+    cashew_module.load_config = lambda profile: replace(
+        load_config(profile), embedding_model=model
+    )
+    initialize_profile_storage = storage.initialize_profile_storage
+
+    def pause_admitted_storage(*args):
+        emit("maintenance_locked")
+        if overlap is not None:
+            if command() != "release":
+                raise RuntimeError("expected release command")
+            (overlap / "phase_started").write_text("migration")
+        return initialize_profile_storage(*args)
+
+    storage.initialize_profile_storage = pause_admitted_storage
     emit("ready")
     if command() != "start":
         raise RuntimeError("expected start command")
+
     db_path = home / "brain.db"
-    dimensions_before = storage.embedding_dimensions(db_path)
+    stored_before, vec_before = storage.embedding_dimensions(db_path)
+    identity_before = storage.runtime_metadata(db_path)
+    provider = initialize()
     try:
-        with cashew_module.admit_operation(
-            graph_path=db_path,
-            model="thenlper/gte-small",
-            embedding_dim=384,
-            supervisor=supervisor,
-            exclusive=True,
-            deadline=0.1,
+        stored_after, vec_after = storage.embedding_dimensions(db_path)
+        identity_after = storage.runtime_metadata(db_path)
+        before = [sorted(stored_before), vec_before]
+        after = [sorted(stored_after), vec_after]
+        health = provider.health_status()
+        if provider._embedding_identity_ready and after == [[384], 384]:
+            outcome = "migrated"
+            assert identity_after["embedding_model"] == model
+            assert int(identity_after["maintenance_epoch"]) == (
+                int(identity_before["maintenance_epoch"]) + 1
+            )
+        elif (
+            overlap is not None
+            and not provider._embedding_identity_ready
+            and provider._sqlite_bootstrap_failed
+            and health["state"] == "degraded"
+            and health["reason_code"] == "identity_unresolved"
+            and health["fallback"] == "keyword"
+            and after == before
+            and identity_after == identity_before
         ):
-            emit("maintenance_locked")
-            if overlap is not None:
-                if command() != "release":
-                    raise RuntimeError("expected release command")
-                (overlap / "phase_started").write_text("migration")
-            storage.repair_embedding_dimension(db_path, "thenlper/gte-small", 384)
+            outcome = "deferred_by_concurrent_writer"
+        else:
+            raise RuntimeError(f"unexpected migration state {health!r}, dimensions {after!r}")
+        emit(
+            "result",
+            result={
+                "completed": True,
+                "dimensions_before": before,
+                "dimensions_after": after,
+                "outcome": outcome,
+            },
+        )
     finally:
-        logging.getLogger("plugins.memory.cashew").removeHandler(capture)
-    dimensions_after = storage.embedding_dimensions(db_path)
-    before = [sorted(dimensions_before[0]), dimensions_before[1]]
-    after = [sorted(dimensions_after[0]), dimensions_after[1]]
-    if after == [[384], 384]:
-        outcome = "migrated"
-    elif overlap is not None and after == before and migration_records:
-        outcome = "deferred_by_concurrent_writer"
-    else:
-        raise RuntimeError("unexpected post-migration dimensions: " + repr(after))
-    emit(
-        "result",
-        result={
-            "completed": True,
-            "dimensions_before": before,
-            "dimensions_after": after,
-            "outcome": outcome,
-            "migration_records": migration_records,
-        },
-    )
+        provider.shutdown()
 
 elif action == "lock":
     lock_path = Path(str(home / "brain.db") + ".sleep.lock")
@@ -472,46 +410,6 @@ def _terminate(process: subprocess.Popen[str]) -> None:
         for stream in (process.stdin, process.stdout, process.stderr):
             if stream is not None and not stream.closed:
                 stream.close()
-
-
-def _run_import_guard_probe(
-    tmp_path: Path, mode: str
-) -> subprocess.CompletedProcess[str]:
-    """Run the module's real guard in an interpreter with a controlled core."""
-    fake_root = tmp_path / mode
-    fake_root.mkdir()
-    return subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            _IMPORT_GUARD_RUNNER,
-            str(Path(__file__).parents[1]),
-            str(fake_root),
-            mode,
-        ],
-        text=True,
-        capture_output=True,
-        timeout=_EXIT_TIMEOUT,
-        check=False,
-    )
-
-
-def test_real_upstream_guard_skips_only_when_top_level_core_is_absent(
-    tmp_path: Path,
-) -> None:
-    """An environment without Cashew skips this real-upstream-only module."""
-    result = _run_import_guard_probe(tmp_path, "missing")
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "missing-core-skipped"
-
-
-def test_real_upstream_guard_does_not_hide_partial_core_installation(
-    tmp_path: Path,
-) -> None:
-    """A present core package missing session fails through the child import."""
-    result = _run_import_guard_probe(tmp_path, "partial")
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "partial-core-failed-naturally"
 
 
 def _result(process: subprocess.Popen[str]) -> dict[str, Any]:
@@ -935,6 +833,8 @@ def test_real_admitted_writer_serializes_before_pinned_migration(
         _send(migration, "start")
         migration_result = _result(migration)
         assert migration_result["outcome"] == "deferred_by_concurrent_writer"
+        assert migration_result["dimensions_before"] == [[1024], 1024]
+        assert migration_result["dimensions_after"] == [[1024], 1024]
         assert not (overlap / "phase_started").exists()
 
         _send(writer, "resume_embeddings")

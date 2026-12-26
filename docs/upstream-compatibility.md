@@ -90,6 +90,7 @@ The module split makes that ownership concrete:
 
 | Module | Owner and reason |
 | --- | --- |
+| [`storage.py`](../plugins/memory/cashew/storage.py) | Hermes profile journal policy, stored graph and cache identity, backup-backed embedding migration, and legacy vec compatibility. The provider acquires the exclusive graph-before-cache admission through persisted identity publication, then decides runtime readiness and starts workers. Cashew owns the engine schema and re-embedding algorithms. |
 | [`sleep_adapter.py`](../plugins/memory/cashew/sleep_adapter.py) | Hermes coordination: profile admission, maintenance lease, journal policy, and embedding-worker handoff around upstream `core.sleep`. |
 | [`embedding_compat.py`](../plugins/memory/cashew/embedding_compat.py) | Pinned compatibility boundary: generation-scoped service/cache facades and the explicit upstream singleton assignments listed below. |
 | [`config.py`](../plugins/memory/cashew/config.py) and [`tools.py`](../plugins/memory/cashew/tools.py) | Hermes configuration, auxiliary-role resolution, and tool envelopes. |

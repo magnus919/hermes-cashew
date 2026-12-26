@@ -107,7 +107,6 @@ import numpy as np
 os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1")
 import plugins.memory.cashew as cashew_module
 from plugins.memory.cashew import CashewMemoryProvider
-from plugins.memory.cashew.config import CashewConfig
 from plugins.memory.cashew._vendor import core
 from plugins.memory.cashew._vendor.core import session as _vendor_session  # noqa: F401
 from plugins.memory.cashew._vendor import core
@@ -269,10 +268,8 @@ elif action == "migration":
     core.config.config.embedding_model = "thenlper/gte-small"
     core.embedding_service._KNOWN_DIMS["thenlper/gte-small"] = 384
     core.embedding_service._default_service = _embedding_service
-    provider = CashewMemoryProvider()
-    provider._config = CashewConfig(embedding_model="thenlper/gte-small")
-    provider._embedding_supervisor = supervisor
-    original_repair = provider._repair_embedding_dimension_locked
+    from plugins.memory.cashew import storage
+
     migration_records = []
     class MigrationCapture(logging.Handler):
         def emit(self, record):
@@ -283,23 +280,29 @@ elif action == "migration":
                 })
     capture = MigrationCapture()
     logging.getLogger("plugins.memory.cashew").addHandler(capture)
-    def paused_repair(db_path):
-        emit("maintenance_locked")
-        if overlap is not None:
-            if command() != "release":
-                raise RuntimeError("expected release command")
-            (overlap / "phase_started").write_text("migration")
-        return original_repair(db_path)
-    provider._repair_embedding_dimension_locked = paused_repair
     emit("ready")
     if command() != "start":
         raise RuntimeError("expected start command")
-    dimensions_before = provider._embedding_dimensions(home / "brain.db")
+    db_path = home / "brain.db"
+    dimensions_before = storage.embedding_dimensions(db_path)
     try:
-        provider._repair_embedding_dimension(home / "brain.db")
+        with cashew_module.admit_operation(
+            graph_path=db_path,
+            model="thenlper/gte-small",
+            embedding_dim=384,
+            supervisor=supervisor,
+            exclusive=True,
+            deadline=0.1,
+        ):
+            emit("maintenance_locked")
+            if overlap is not None:
+                if command() != "release":
+                    raise RuntimeError("expected release command")
+                (overlap / "phase_started").write_text("migration")
+            storage.repair_embedding_dimension(db_path, "thenlper/gte-small", 384)
     finally:
         logging.getLogger("plugins.memory.cashew").removeHandler(capture)
-    dimensions_after = provider._embedding_dimensions(home / "brain.db")
+    dimensions_after = storage.embedding_dimensions(db_path)
     before = [sorted(dimensions_before[0]), dimensions_before[1]]
     after = [sorted(dimensions_after[0]), dimensions_after[1]]
     if after == [[384], 384]:

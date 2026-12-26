@@ -22,6 +22,29 @@ SHA = "a" * 40
 WHEEL = "hermes_cashew-0.11.0-py3-none-any.whl"
 SDIST = "hermes_cashew-0.11.0.tar.gz"
 API = publication.GITHUB_API
+WARNING = (
+    "**Managed GitHub v0.10.3 upgrades: backup and manual cron migration required.** "
+    "Before replacing the plugin, stop the target profile and all writers to its scheduler "
+    "store. Select the target with explicit `--profile` and verify its resolved home. "
+    "Verify a restorable backup of the exact prior pin and archive, profile and memory "
+    "(including any custom graph), full job ID, schedule, next run, enabled state, "
+    "and original script bytes.\n\n"
+    "Cashew does not adopt an unmarked sleep job automatically. Manually transition only "
+    "the exact prior Cashew job when its owner and private script are verified. Stop if "
+    "a job or script reference is shared, unknown, or ambiguous. Do not rewrite the shared "
+    "script or create a second job. Follow the [cron migration and rollback guide]"
+    f"(https://github.com/magnus919/hermes-cashew/blob/{SHA}/"
+    "docs/cron-upgrade.md#migrate-an-unmarked-sleep-job).\n\n"
+    "Do not use stock Hermes backup/import as a named-profile restore pair. Stock Hermes "
+    "v1.1.0 import can install or start a gateway even when none is running. Use a verified "
+    "offline restore plan. Limit any stock-import rehearsal to a disposable, isolated "
+    "environment with a verified service guard. Do not use it to restore live/default homes "
+    "or named profiles. If the upgrade fails, restore the exact prior code, scheduler state, "
+    "script and memory, and verify the restoration before resuming. The PyPI 0.10.2 wheel "
+    "upgrade is a separate path."
+)
+GENERATED = "## What's Changed\n- A generated note"
+NOTES = f"{WARNING}\n\n{GENERATED}"
 
 
 @pytest.fixture
@@ -38,7 +61,13 @@ def public(tmp_path, monkeypatch):
         "info": {"name": "hermes-cashew", "version": "0.11.0"},
         "urls": [],
     }
-    github = {"tag_name": TAG, "draft": False, "prerelease": False, "assets": []}
+    github = {
+        "tag_name": TAG,
+        "draft": False,
+        "prerelease": False,
+        "assets": [],
+        "body": NOTES,
+    }
     blobs = {}
     for filename, file in expected.items():
         pypi_url = f"https://files.pythonhosted.org/packages/{filename}"
@@ -262,7 +291,6 @@ def draft_service(public, tmp_path, monkeypatch):
             "id": 42,
             "target_commitish": "main",
             "name": TAG,
-            "body": "Generated notes",
             "draft": True,
             "assets": [],
         },
@@ -271,6 +299,9 @@ def draft_service(public, tmp_path, monkeypatch):
         "tag_after_upload": None,
     }
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("GITHUB_RUN_ID", "123")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
 
     def live_tag(tag, sha):
         calls.append(("tag", tag, sha))
@@ -301,11 +332,12 @@ def draft_service(public, tmp_path, monkeypatch):
                 "draft": True,
                 "prerelease": False,
                 "generate_release_notes": True,
+                "body": WARNING + "\n\n",
             }
             state["listing"].append({"id": 42, "tag_name": TAG, "draft": True})
         elif url.endswith("/releases/42") and method == "PATCH":
             assert body == {"draft": False}
-            return {**state["draft"], "draft": False}
+            return {**state["draft"], "draft": False, **state.get("patch_response", {})}
         else:
             assert url.endswith("/releases/42") and method == "GET"
         return state["draft"]
@@ -373,6 +405,173 @@ def test_exact_id_staging_and_public_transition(tmp_path, draft_service):
         ("tag", TAG, SHA),
         ("PATCH", f"{API}/releases/42"),
     ]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        None,
+        GENERATED,
+        WARNING[:100] + "\n\n" + GENERATED,
+        NOTES.replace(SHA, "b" * 40),
+        f"{GENERATED}\n\n{WARNING}",
+        WARNING + " \n\n",
+        WARNING + "lookalike suffix",
+    ],
+)
+@pytest.mark.parametrize("phase", ["create", "draft", "reread", "patch", "public"])
+def test_upgrade_warning_is_required_at_each_github_boundary(
+    tmp_path, monkeypatch, public, draft_service, phase, body
+):
+    expected, state, calls = draft_service
+    error = "upgrade warning prefix|generated notes suffix|draft changed"
+    if phase == "public":
+        public[2]["body"] = body
+        with pytest.raises(ValueError, match=error):
+            publication.verify_public(TAG, SHA, expected, True)
+        return
+    if phase == "create":
+        state["draft"]["body"] = body
+        with pytest.raises(ValueError, match=error):
+            publication.stage_draft(TAG, SHA, expected, tmp_path)
+        assert not any(call[0] == "upload" for call in calls)
+        assert not (tmp_path / "output").exists()
+        return
+
+    publication.stage_draft(TAG, SHA, expected, tmp_path)
+    calls.clear()
+    if phase == "draft":
+        state["draft"]["body"] = body
+    elif phase == "reread":
+        monkeypatch.setattr(
+            publication, "verify_managed", lambda _: state["draft"].update(body=body)
+        )
+    else:
+        state["patch_response"] = {"body": body}
+    with pytest.raises(ValueError, match=error):
+        publication.publish_draft(TAG, SHA, expected, 42)
+    assert any(call[0] == "PATCH" for call in calls) == (phase == "patch")
+    if phase == "draft":
+        assert not any(call[0] == "download" for call in calls)
+
+
+def test_other_stable_tag_keeps_legacy_generated_notes_behavior():
+    assert publication.upgrade_warning("v0.12.0", SHA) is None
+    publication.require_release_notes({"body": GENERATED}, "v0.12.0", SHA)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "absent",
+        "stale",
+        "tag",
+        "sha",
+        "release_id",
+        "run_id",
+        "attempt",
+        "bad-digest",
+        "different-digest",
+    ],
+)
+def test_wrong_local_notes_receipt_blocks_publication(
+    tmp_path, monkeypatch, draft_service, failure
+):
+    expected, _, calls = draft_service
+    publication.stage_draft(TAG, SHA, expected, tmp_path)
+    receipt = tmp_path / "release-notes-123-2-42.json"
+    if failure == "absent":
+        receipt.unlink()
+    elif failure == "stale":
+        monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "3")
+    else:
+        data = json.loads(receipt.read_text())
+        if failure in {"bad-digest", "different-digest"}:
+            data["body_sha256"] = (
+                "not a digest" if failure == "bad-digest" else "0" * 64
+            )
+        else:
+            data[failure] = 43 if failure == "release_id" else "wrong"
+        receipt.write_text(json.dumps(data))
+    calls.clear()
+    with pytest.raises(
+        (OSError, ValueError), match="release-notes|receipt|body changed"
+    ):
+        publication.publish_draft(TAG, SHA, expected, 42)
+    assert not any(call[0] in {"download", "PATCH"} for call in calls)
+
+
+@pytest.mark.parametrize("phase", ["draft", "patch", "public"])
+def test_generated_suffix_must_match_original_receipt(
+    tmp_path, monkeypatch, public, draft_service, phase
+):
+    expected, state, calls = draft_service
+    publication.stage_draft(TAG, SHA, expected, tmp_path)
+    calls.clear()
+    changed = NOTES.replace("A generated note", "A different note")
+    if phase == "public":
+        dist = tmp_path / "dist"
+        dist.mkdir()
+        for filename in expected:
+            (dist / filename).write_bytes((tmp_path / filename).read_bytes())
+        public[2].update(id=42)
+        for key, value in {
+            "GITHUB_REF_NAME": TAG,
+            "GITHUB_SHA": SHA,
+            "GITHUB_REPOSITORY": publication.REPO,
+        }.items():
+            monkeypatch.setenv(key, value)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                str(SCRIPT),
+                "--dist",
+                str(dist),
+                "--include-github",
+                "--release-id",
+                "42",
+            ],
+        )
+        publication.main()
+        public[2]["body"] = changed
+        with pytest.raises(SystemExit, match="body changed since generation"):
+            publication.main()
+        return
+    if phase == "draft":
+        state["draft"]["body"] = changed
+    else:
+        state["patch_response"] = {"body": changed}
+    with pytest.raises(ValueError, match="body changed since generation"):
+        publication.publish_draft(TAG, SHA, expected, 42)
+    assert any(call[0] == "PATCH" for call in calls) == (phase == "patch")
+
+
+def test_pre_pypi_renders_exact_candidate_guide_offline(draft_service):
+    assert publication.upgrade_warning(TAG, SHA) == WARNING
+    guide = SCRIPT.parents[1] / "docs/cron-upgrade.md"
+    assert "## Migrate an unmarked sleep job" in guide.read_text().splitlines()
+    publication.prepare_pypi(TAG, SHA)
+
+
+@pytest.mark.parametrize("problem", ["heading", "link"])
+def test_pre_pypi_rejects_invalid_candidate_guide(
+    tmp_path, monkeypatch, draft_service, problem
+):
+    if problem == "heading":
+        monkeypatch.setattr(
+            publication, "__file__", str(tmp_path / "scripts/verify.py")
+        )
+        (tmp_path / "docs").mkdir()
+        (tmp_path / "docs/cron-upgrade.md").write_text("## Wrong heading\n")
+    else:
+        monkeypatch.setattr(
+            publication,
+            "upgrade_warning",
+            lambda tag, sha: WARNING.replace(SHA, "b" * 40),
+        )
+    with pytest.raises(ValueError, match="exact candidate"):
+        publication.prepare_pypi(TAG, SHA)
 
 
 @pytest.mark.parametrize("failure", ["moved", "deleted", "revoked", "expired"])
@@ -465,7 +664,7 @@ def test_reread_rejects_changes_during_live_admission(
         elif change == "missing-asset":
             draft["assets"].pop()
         elif change == "notes":
-            draft["body"] = "changed"
+            draft["body"] = NOTES.replace("A generated note", "A different note")
         elif change == "id":
             draft["id"] = 555
         elif change == "tag":

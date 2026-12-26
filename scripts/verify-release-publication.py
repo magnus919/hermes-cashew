@@ -34,6 +34,8 @@ PYPI_FILES = frozenset({"files.pythonhosted.org"})
 RETRY_DELAYS = (0, 3, 6, 12, 24)
 CHUNK_SIZE = 1024 * 1024
 MAX_JSON = 2 * CHUNK_SIZE
+UPGRADE_GUIDE = "docs/cron-upgrade.md"
+UPGRADE_ANCHOR = "migrate-an-unmarked-sleep-job"
 
 
 class File(NamedTuple):
@@ -48,6 +50,113 @@ class NotAvailableError(Exception):
 def require(valid: bool, message: str) -> None:
     if not valid:
         raise ValueError(message)
+
+
+def upgrade_warning(tag: str, sha: str) -> str | None:
+    if tag != "v0.11.0":
+        return None
+    guide = f"https://github.com/{REPO}/blob/{sha}/{UPGRADE_GUIDE}#{UPGRADE_ANCHOR}"
+    return (
+        "**Managed GitHub v0.10.3 upgrades: backup and manual cron migration required.** "
+        "Before replacing the plugin, stop the target profile and all writers to its "
+        "scheduler store. Select the target with explicit `--profile` and verify its "
+        "resolved home. Verify a restorable backup of the exact prior pin and archive, "
+        "profile and memory (including any custom graph), full job ID, schedule, next "
+        "run, enabled state, and original script bytes.\n\n"
+        "Cashew does not adopt an unmarked sleep job automatically. Manually transition "
+        "only the exact prior Cashew job when its owner and private script are verified. "
+        "Stop if a job or script reference is shared, unknown, or ambiguous. Do not "
+        "rewrite the shared script or create a second job. Follow the "
+        f"[cron migration and rollback guide]({guide}).\n\n"
+        "Do not use stock Hermes backup/import as a named-profile restore pair. Stock "
+        "Hermes v1.1.0 import can install or start a gateway even when none is running. "
+        "Use a verified offline restore plan. Limit any stock-import rehearsal to a "
+        "disposable, isolated environment with a verified service guard. Do not use it "
+        "to restore live/default homes or named profiles. If the upgrade fails, restore "
+        "the exact prior code, scheduler state, script and memory, and verify the "
+        "restoration before resuming. The PyPI 0.10.2 wheel upgrade is a separate path."
+    )
+
+
+def validate_upgrade_warning(tag: str, sha: str) -> None:
+    warning = upgrade_warning(tag, sha)
+    if warning is None:
+        return
+    guide = f"https://github.com/{REPO}/blob/{sha}/{UPGRADE_GUIDE}#{UPGRADE_ANCHOR}"
+    require(
+        f"[cron migration and rollback guide]({guide})" in warning,
+        "upgrade warning does not link to the exact candidate guide",
+    )
+    source = Path(__file__).resolve().parents[1] / UPGRADE_GUIDE
+    require(
+        source.read_text(encoding="utf-8")
+        .splitlines()
+        .count("## Migrate an unmarked sleep job")
+        == 1,
+        "exact candidate cron migration heading is missing or ambiguous",
+    )
+
+
+def require_release_notes(
+    release: dict, tag: str, sha: str, expected_digest: str | None = None
+) -> str | None:
+    warning = upgrade_warning(tag, sha)
+    if warning is None:
+        return None
+    body = release.get("body")
+    require(
+        isinstance(body, str) and body.startswith(warning),
+        "GitHub release notes lack the exact upgrade warning prefix",
+    )
+    generated = body[len(warning) :]
+    require(
+        generated.startswith("\n") and bool(generated.strip()),
+        "GitHub release notes lack the generated notes suffix",
+    )
+    actual_digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    require(
+        expected_digest is None or actual_digest == expected_digest,
+        "GitHub release notes body changed since generation",
+    )
+    return actual_digest
+
+
+def notes_receipt(tag: str, sha: str, release_id: int) -> tuple[Path, dict]:
+    run_id, attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
+    require(
+        all(re.fullmatch(r"[1-9][0-9]*", value) for value in (run_id, attempt)),
+        "invalid release notes run or attempt",
+    )
+    temp = Path(os.environ["RUNNER_TEMP"])
+    require(temp.is_absolute(), "release notes require the same GitHub runner temp")
+    # Stage, publish and public verification are steps of the same runner job.
+    return temp / f"release-notes-{run_id}-{attempt}-{exact_id(release_id)}.json", {
+        "release_id": release_id,
+        "tag": tag,
+        "sha": sha,
+        "run_id": run_id,
+        "attempt": attempt,
+    }
+
+
+def load_notes_digest(tag: str, sha: str, release_id: int) -> str | None:
+    if tag != "v0.11.0":
+        return None
+    path, identity = notes_receipt(tag, sha, release_id)
+    with path.open("rb") as receipt:
+        raw = receipt.read(1025)
+    require(len(raw) <= 1024, "oversized release notes receipt")
+    data = json.loads(raw)
+    require(isinstance(data, dict), "invalid release notes receipt")
+    body_digest = data.pop("body_sha256", None)
+    require(
+        data == identity
+        and type(data["release_id"]) is int
+        and isinstance(body_digest, str)
+        and re.fullmatch(r"[0-9a-f]{64}", body_digest) is not None,
+        "invalid release notes receipt identity or digest",
+    )
+    return body_digest
 
 
 def validate_url(url: str, hosts: frozenset[str]) -> None:
@@ -228,6 +337,8 @@ def verify_public(
     expected: dict[str, File],
     github: bool,
     release_id: int | None = None,
+    *,
+    notes_digest: str | None = None,
 ) -> None:
     verify_tag(tag, sha)
     version = tag[1:]
@@ -248,6 +359,7 @@ def verify_public(
             and (release_id is None or exact_id(release["id"]) == release_id),
             "GitHub did not identify the exact published stable release",
         )
+        require_release_notes(release, tag, sha, notes_digest)
         verify_files(release["assets"], expected, tag=tag, source="GitHub")
     verify_tag(tag, sha)
 
@@ -388,6 +500,7 @@ def prepare_pypi(tag: str, sha: str) -> None:
     verify_tag(tag, sha)
     verify_managed("pypi")
     require_default_head(sha)
+    validate_upgrade_warning(tag, sha)
     verify_tag(tag, sha)
 
 
@@ -396,7 +509,9 @@ def stage_draft(tag: str, sha: str, expected: dict[str, File], directory: Path) 
     require_unique_release(tag)
     verify_managed("github")
     require_default_head(sha)
+    validate_upgrade_warning(tag, sha)
     verify_tag(tag, sha)
+    warning = upgrade_warning(tag, sha)
     draft = github_json(
         f"{GITHUB_API}/releases",
         method="POST",
@@ -407,6 +522,7 @@ def stage_draft(tag: str, sha: str, expected: dict[str, File], directory: Path) 
             "draft": True,
             "prerelease": False,
             "generate_release_notes": True,
+            **({"body": warning + "\n\n"} if warning is not None else {}),
         },
     )
     release_id = exact_id(draft["id"])
@@ -414,7 +530,12 @@ def stage_draft(tag: str, sha: str, expected: dict[str, File], directory: Path) 
         f"Inspect GitHub draft {release_id} if staging does not complete.", flush=True
     )
     require_release(draft, release_id, tag, draft=True)
+    body_digest = require_release_notes(draft, tag, sha)
     require(draft["assets"] == [], "expected a newly created empty GitHub draft")
+    if body_digest is not None:
+        path, identity = notes_receipt(tag, sha, release_id)
+        with path.open("x", encoding="utf-8") as receipt:
+            json.dump({**identity, "body_sha256": body_digest}, receipt)
     for name, local in expected.items():
         data = (directory / name).read_bytes()
         require(digest([data]) == local, f"local artifact changed: {name}")
@@ -443,10 +564,12 @@ def publish_draft(
     tag: str, sha: str, expected: dict[str, File], release_id: int
 ) -> None:
     endpoint = f"{GITHUB_API}/releases/{release_id}"
+    notes_digest = load_notes_digest(tag, sha, release_id)
     verify_public(tag, sha, expected, False)
     require_unique_release(tag, release_id)
     draft = github_json(endpoint)
     require_release(draft, release_id, tag, draft=True)
+    require_release_notes(draft, tag, sha, notes_digest)
     snapshot = draft_snapshot(draft)
     verify_files(draft["assets"], expected, tag=tag, source="GitHub", draft=True)
     verify_managed("github")
@@ -458,9 +581,11 @@ def publish_draft(
         draft_snapshot(current) == snapshot,
         "GitHub draft changed after asset verification",
     )
+    require_release_notes(current, tag, sha, notes_digest)
     verify_tag(tag, sha)
     published = github_json(endpoint, method="PATCH", body={"draft": False})
     require_release(published, release_id, tag, draft=False)
+    require_release_notes(published, tag, sha, notes_digest)
 
 
 def wait_for_public(check: Callable[[], None], sleep: Callable[[int], None]) -> None:
@@ -514,9 +639,19 @@ def main() -> None:
             else:
                 if args.release_id is not None:
                     exact_id(args.release_id)
+                notes_digest = None
+                if args.include_github and tag == "v0.11.0":
+                    notes_digest = load_notes_digest(
+                        tag, sha, exact_id(args.release_id)
+                    )
                 wait_for_public(
                     lambda: verify_public(
-                        tag, sha, files, args.include_github, args.release_id
+                        tag,
+                        sha,
+                        files,
+                        args.include_github,
+                        args.release_id,
+                        notes_digest=notes_digest,
                     ),
                     time.sleep,
                 )

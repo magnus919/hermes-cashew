@@ -103,7 +103,7 @@ imports found the following retained seams. `embedding_compat.py` exports
 `UPSTREAM_COMPATIBILITY_SHIMS`, covering
 `core.config.get_embedding_model`,
 `core.embedding_service._default_service`, and
-`core.embedding_service._KNOWN_DIMS[model]`. Pre-compression uses the public
+`core.embedding_service._KNOWN_DIMS`. Pre-compression uses the public
 `core.db.set_node_tags` writer and isolates the remaining
 `core.session._create_node` call in `_insert_pre_compression_insight`. The
 pinned source has no public insert for already-extracted insight nodes.

@@ -527,7 +527,8 @@ def test_pinned_upstream_shims_are_bounded_and_have_retirement_provenance(
 
     def assigned_target(target: ast.expr) -> str | None:
         if isinstance(target, ast.Subscript):
-            return assigned_target(target.value)
+            attribute = assigned_target(target.value)
+            return f"{attribute}[item]" if attribute is not None else None
         if isinstance(target, ast.Attribute) and target.attr in attributes:
             return target.attr
         return None
@@ -542,5 +543,7 @@ def test_pinned_upstream_shims_are_bounded_and_have_retirement_provenance(
         if (attribute := assigned_target(node)) is not None
     ]
     assert sorted(shim_writes) == [
-        ("embedding_compat.py", attribute) for attribute in sorted(attributes)
+        ("embedding_compat.py", "_KNOWN_DIMS[item]"),
+        ("embedding_compat.py", "_default_service"),
+        ("embedding_compat.py", "embedding_model"),
     ]

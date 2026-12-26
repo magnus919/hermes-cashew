@@ -7,9 +7,11 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from contextlib import contextmanager
 
 import pytest
 
+from plugins.memory import cashew
 from plugins.memory.cashew import CashewMemoryProvider
 from plugins.memory.cashew.config import DEFAULTS, resolve_db_path
 
@@ -107,6 +109,74 @@ def test_max_nodes_override_wins_over_recall_k(tmp_path):
         p.shutdown()
 
 
+def test_integral_json_number_is_normalized_for_retrieval(tmp_path, mocker):
+    provider = _make_initialized_provider(tmp_path)
+    retrieve = mocker.patch(
+        "plugins.memory.cashew._retrieve_with_embedding_wait", return_value=[]
+    )
+    try:
+        args = json.loads('{"query":"hello","max_nodes":2.0}')
+        assert json.loads(provider.handle_tool_call("cashew_query", args))["ok"]
+        limit = retrieve.call_args.kwargs["top_k"]
+        assert type(limit) is int and limit == 2
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize("phase", ["parse", "admission"])
+def test_query_does_not_cross_runtime_generation(tmp_path, mocker, phase):
+    provider = _make_initialized_provider(tmp_path / "old", recall_k=1)
+    provider.save_config({"recall_k": 20}, str(tmp_path / "new"))
+    retrieve = mocker.patch(
+        "plugins.memory.cashew._retrieve_with_embedding_wait", return_value=[]
+    )
+    keyword = mocker.patch.object(provider, "_keyword_search", return_value=[])
+    original_parse = cashew.parse_query_options
+    original_admission = provider._operation_admission
+    switched = False
+
+    def replace_runtime():
+        provider.shutdown()
+        provider.initialize("new", hermes_home=str(tmp_path / "new"))
+
+    def parse(args, default_max_nodes):
+        replace_runtime()
+        return original_parse(args, default_max_nodes)
+
+    @contextmanager
+    def admit(**kwargs):
+        nonlocal switched
+        if not switched:
+            switched = True
+            replace_runtime()
+        with original_admission(**kwargs) as token:
+            yield token
+
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            if phase == "parse":
+                patch.setattr(cashew, "parse_query_options", parse)
+            else:
+                patch.setattr(provider, "_operation_admission", admit)
+            assert json.loads(
+                provider.handle_tool_call("cashew_query", {"query": "old"})
+            ) == {
+                "ok": False,
+                "tool": "cashew_query",
+                "error": "cashew recall failed",
+                "query": "old",
+            }
+        retrieve.assert_not_called()
+        keyword.assert_not_called()
+        assert provider.health_status()["tools"]["query_failed"] == 0
+        assert json.loads(provider.handle_tool_call("cashew_query", {"query": "new"}))[
+            "ok"
+        ]
+        assert retrieve.call_args.kwargs["top_k"] == 20
+    finally:
+        provider.shutdown()
+
+
 def test_unknown_tool_returns_error_envelope_and_logs_once(tmp_path, caplog):
     """RECALL-03: name != cashew_query -> error envelope + one WARNING (no exc_info)."""
     p = _make_initialized_provider(tmp_path)
@@ -169,7 +239,7 @@ def test_missing_query_returns_error_envelope_and_logs_once(tmp_path, caplog):
         ({"query": ["text"]}, None),
         *[
             ({"query": "text", "max_nodes": value}, "text")
-            for value in (None, True, "2", 2.0, 0, 21)
+            for value in (None, True, "2", 2.5, float("inf"), float("nan"), 0, 21)
         ],
         ({"query": "text", "domain": ""}, "text"),
         ({"query": "text", "domain": None}, "text"),

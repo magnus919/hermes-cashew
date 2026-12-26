@@ -96,12 +96,16 @@ def parse_query_options(
     args: dict[str, Any], default_max_nodes: int
 ) -> tuple[int, str | None, str | None, list[str] | None]:
     max_nodes = args.get("max_nodes", default_max_nodes)
-    if "max_nodes" in args and (
-        not isinstance(max_nodes, int)
-        or isinstance(max_nodes, bool)
-        or not _MIN_QUERY_NODES <= max_nodes <= _MAX_QUERY_NODES
-    ):
-        raise ValueError("invalid max_nodes")
+    if "max_nodes" in args:
+        # Draft 7's integer type includes integral JSON numbers such as 2.0.
+        if (
+            isinstance(max_nodes, bool)
+            or not isinstance(max_nodes, (int, float))
+            or not _MIN_QUERY_NODES <= max_nodes <= _MAX_QUERY_NODES
+            or (isinstance(max_nodes, float) and not max_nodes.is_integer())
+        ):
+            raise ValueError("invalid max_nodes")
+        max_nodes = int(max_nodes)
     domain = args.get("domain")
     if "domain" in args and (not isinstance(domain, str) or not domain):
         raise ValueError("invalid domain")

@@ -3541,24 +3541,38 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
         if name == "cashew_query":
             raw_query = args.get("query")
             query = raw_query if isinstance(raw_query, str) else None
-            config = self._config
-            if config is None or self._initializing or self._shutdown_started.is_set():
+            with self._sync_state_lock:
+                config = self._config
+                if self._initializing or self._shutdown_started.is_set():
+                    config = None
+                if config is not None:
+                    recall_k = config.recall_k
+                    ledger = self._outcomes
+                    generation = self._health_generation
+                    identity_ready = self._embedding_identity_ready
+                    db_path = self._db_path
+            if config is None:
                 return build_error_envelope(query=query)
+
+            def runtime_is_current() -> bool:
+                with self._sync_state_lock:
+                    return config is self._config and self._outcome_current_locked(
+                        ledger, generation
+                    )
+
             try:
                 if query is None:
                     raise ValueError("invalid query")
                 max_nodes, domain, tag, exclude_tags = parse_query_options(
-                    args, config.recall_k
+                    args, recall_k
                 )
             except ValueError:
                 logger.warning(
                     "cashew tool call %r has invalid arguments", name, exc_info=True
                 )
                 return build_error_envelope(query=query)
-            with self._sync_state_lock:
-                ledger = self._outcomes
-                generation = self._health_generation
-                identity_ready = self._embedding_identity_ready
+            if not runtime_is_current():
+                return build_error_envelope(query=query)
             try:
                 _t0 = time.perf_counter()
                 with trace_operation(
@@ -3571,10 +3585,13 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                         # phase.  In particular, enrichment and access metrics
                         # must not reacquire against a newer provider identity
                         # after BFS has produced its node IDs.
-                        with self._operation_admission():
+                        with self._operation_admission() as admission:
+                            if not runtime_is_current():
+                                return build_error_envelope(query=query)
+                            graph_path = admission.graph_path
                             try:
                                 results = _retrieve_with_embedding_wait(
-                                    db_path=str(self._db_path),
+                                    db_path=str(graph_path),
                                     query=query,
                                     top_k=max_nodes,
                                     domain=domain,
@@ -3586,17 +3603,35 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                                 results = None
                             if results:
                                 node_ids = [r.node_id for r in results]
-                                nodes = self._enrich_results(node_ids)
+                                nodes = self._enrich_results(
+                                    node_ids, db_path=graph_path
+                                )
                             else:
                                 nodes = self._keyword_search(
-                                    query, max_nodes, domain, tag, exclude_tags
+                                    query,
+                                    max_nodes,
+                                    domain,
+                                    tag,
+                                    exclude_tags,
+                                    db_path=graph_path,
                                 )
-                            if nodes:
-                                self._update_access_metrics([n["id"] for n in nodes])
+                            if nodes and runtime_is_current():
+                                self._update_access_metrics(
+                                    [n["id"] for n in nodes], db_path=graph_path
+                                )
                     else:
                         results = None
-                        nodes = self._keyword_search(
-                            query, max_nodes, domain, tag, exclude_tags
+                        nodes = (
+                            self._keyword_search(
+                                query,
+                                max_nodes,
+                                domain,
+                                tag,
+                                exclude_tags,
+                                db_path=db_path,
+                            )
+                            if db_path is not None
+                            else []
                         )
                     if nodes:
                         context = self._format_context(nodes)

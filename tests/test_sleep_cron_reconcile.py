@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 import plugins.memory.cashew as provider_module
+from integration.run_pinned_host import _legacy_cron_script
 from plugins.memory.cashew import CashewMemoryProvider
 from plugins.memory.cashew.admission import OperationAdmissionError
 from plugins.memory.cashew.config import CashewConfig
@@ -680,20 +681,7 @@ def test_reconcile_existing_sleep_cron_upgrades_inactive_profile_without_touchin
     impl = Path(provider_module.__file__).parent.resolve()
     marker = installation_marker(profile_a, impl, provider_a._config)
     template = (impl / "sleep_cron_script.py").read_text(encoding="utf-8")
-    legacy_template = template.replace(
-        "        if not config_module.is_memory_provider_active(\n"
-        "            hermes_home, **activation_options\n"
-        "        ):\n"
-        "            print(json.dumps({}))\n"
-        "            return\n",
-        "",
-    ).replace(
-        "                if not config_module.is_memory_provider_active(\n"
-        "                    hermes_home, **activation_options\n"
-        "                ):\n"
-        '                    raise _CronAdmissionError("Cashew memory provider is inactive")\n',
-        "",
-    )
+    legacy_template = _legacy_cron_script(template)
     script_a = profile_a / "scripts" / CRON_SCRIPT_NAME
     script_a.parent.mkdir(parents=True)
     if mismatch:

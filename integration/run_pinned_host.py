@@ -14,6 +14,7 @@ public archive URL, revision, and SHA256 required before running this script.
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import csv
 import hashlib
@@ -63,6 +64,35 @@ def _parse_cron_result(stdout: str) -> dict[str, Any]:
     if payload.get("nodes_selected", 0) < 1:
         raise AssertionError(f"cron script selected no eligible nodes: {payload!r}")
     return payload
+
+
+def _legacy_cron_script(upgraded: str) -> str:
+    """Remove only the two activation guards from a generated test script."""
+    lines = upgraded.splitlines(keepends=True)
+    guards = []
+    for node in ast.walk(ast.parse(upgraded)):
+        match node:
+            case ast.If(
+                test=ast.UnaryOp(
+                    op=ast.Not(),
+                    operand=ast.Call(
+                        func=ast.Attribute(
+                            value=ast.Name(id="config_module"),
+                            attr="is_memory_provider_active",
+                        )
+                    ),
+                ),
+                orelse=[],
+            ):
+                guards.append(node)
+    if len(guards) != 2:
+        raise AssertionError(f"expected two activation guards, found {len(guards)}")
+    for guard in sorted(guards, key=lambda node: node.lineno, reverse=True):
+        del lines[guard.lineno - 1 : guard.end_lineno]
+    legacy = "".join(lines)
+    assert "is_memory_provider_active" not in legacy
+    compile(legacy, "<legacy Cashew cron fixture>", "exec")
+    return legacy
 
 
 def _git_revision(source: Path) -> str | None:
@@ -615,7 +645,18 @@ def _exercise_real_host(mode: str, hermes_source: Path, plugin_source: Path) -> 
         assert len(jobs) == 1, jobs
         assert jobs[0].get("no_agent") is True
         script_path = home / "scripts" / "cashew-sleep-cycle.py"
+        assert jobs[0].get("script") == script_path.name
         assert script_path.is_file()
+        cron_reconcile_module = importlib.import_module(
+            f"{provider_module.__name__}.cron_reconcile"
+        )
+        implementation = provider_origin.parent
+        template = (implementation / "sleep_cron_script.py").read_text(encoding="utf-8")
+        marker = cron_reconcile_module.installation_marker(
+            home, implementation, provider._config
+        )
+        upgraded_script = script_path.read_text(encoding="utf-8")
+        assert upgraded_script == cron_reconcile_module.render_script(template, marker)
         cron_env = os.environ.copy()
         cron_env["PYTHONPATH"] = os.pathsep.join(
             (str(stubs.parent), str(import_root), str(hermes_source))
@@ -696,39 +737,25 @@ def _exercise_real_host(mode: str, hermes_source: Path, plugin_source: Path) -> 
         # Simulate a pre-upgrade generated script (lacking the activation check)
         # while Cashew is inactive, and verify BOTH the supported explicit
         # reconciliation path and automatic self-reconciliation on cron tick.
-        upgraded_script = script_path.read_text(encoding="utf-8")
-        assert "is_memory_provider_active" in upgraded_script
-        legacy_script = upgraded_script.replace(
-            "        if not config_module.is_memory_provider_active(hermes_home):\n"
-            "            print(json.dumps({}))\n"
-            "            return\n",
-            "",
-        ).replace(
-            "                if not config_module.is_memory_provider_active(hermes_home):\n"
-            '                    raise _CronAdmissionError("Cashew memory provider is inactive")\n',
-            "",
-        )
-        assert "is_memory_provider_active" not in legacy_script
+        assert script_path.read_text(encoding="utf-8") == upgraded_script
+        legacy_script = _legacy_cron_script(upgraded_script)
 
         (home / "config.yaml").write_text("memory:\n  provider: ''\n", encoding="utf-8")
         script_path.write_text(legacy_script, encoding="utf-8")
-        cron_reconcile_module = importlib.import_module(
-            f"{provider_module.__name__}.cron_reconcile"
-        )
         reconcile_result = cron_reconcile_module.reconcile_existing_sleep_cron(
-            home, implementation=provider_origin.parent
+            home, implementation=implementation
         )
         assert reconcile_result["status"] == "reconciled", reconcile_result
         assert reconcile_result["job_id"] == jobs[0]["id"], reconcile_result
         assert reconcile_result["script_updated"] is True, reconcile_result
-        assert "is_memory_provider_active" in script_path.read_text(encoding="utf-8")
+        assert script_path.read_text(encoding="utf-8") == upgraded_script
         assert json.loads(_run_via_no_agent_scheduler(jobs[0])) == {}
 
         # Even if a pre-upgrade script ticks before manual reconciliation on an
         # inactive profile, it must skip writes AND refresh the script in place.
         script_path.write_text(legacy_script, encoding="utf-8")
         assert json.loads(_run_via_no_agent_scheduler(jobs[0])) == {}
-        assert "is_memory_provider_active" in script_path.read_text(encoding="utf-8")
+        assert script_path.read_text(encoding="utf-8") == upgraded_script
         with sqlite3.connect(str(db_path)) as connection:
             assert (
                 connection.execute(

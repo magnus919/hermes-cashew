@@ -12,7 +12,14 @@ consolidation on a persistent Hermes cron schedule.
 
 ## Integrity audit
 
-Existing profiles can be inspected without opening a writable database:
+Existing profiles can be inspected without opening a writable database. In the
+Python environment that owns the wheel, run:
+
+```bash
+python -m hermes_cashew.integrity /path/to/brain.db
+```
+
+From a source checkout or editable install, use the source module instead:
 
 ```bash
 python -m plugins.memory.cashew.integrity /path/to/brain.db
@@ -29,10 +36,12 @@ effect. Reports include only bounded counts and reason codes; historical merge
 intent remains an explicit manual-review item because it cannot be reconstructed
 from the stored graph safely.
 
-The explicit operator apply surface is opt-in and backup-backed:
+The explicit operator apply surface is opt-in and backup-backed. Use
+`hermes_cashew.integrity` for a wheel or `plugins.memory.cashew.integrity` for
+source or editable development:
 
 ```bash
-python -m plugins.memory.cashew.integrity --apply --confirm /path/to/brain.db
+python -m hermes_cashew.integrity --apply --confirm /path/to/brain.db
 ```
 
 The command takes the canonical exclusive maintenance lease, reads the stored
@@ -122,6 +131,29 @@ hermes memory setup
 hermes gateway restart
 ```
 
+### Owner-managed wheel
+
+Prefer the [Hermes-managed install](#install). If you own the Python
+environment that runs Hermes Agent v1.1.0, install the Cashew wheel into that
+same environment, select `memory.provider: cashew`, and restart Hermes. On
+POSIX, the in-process loader discovers the `cashew` memory-provider entry
+point without a checkout or a provider symlink. The scheduled script runs in
+the same wheel environment; restart or reinitialize Cashew after replacing or
+moving that environment. This does not cover hosted plugin isolation or make
+Hermes preserve a manually installed wheel across a managed environment
+rebuild.
+
+When upgrading a wheel installed with the old development symlink workaround,
+stop the old Hermes process and scheduler cleanly and back up the profile's
+Cashew configuration and database. If an unmarked job remains, keep the
+scheduler stopped and review the
+[legacy cron migration procedure](docs/cron-upgrade.md#migrate-an-unmarked-sleep-job)
+before removing the workaround or restarting. Its managed-install commands
+are specific to that install path. Do not assume the wheel adopts or pauses
+an unmarked job. Once any ownership conflict is resolved, remove only the
+workaround symlink and start Hermes with the new wheel environment. A real
+directory install still takes precedence over the wheel.
+
 ## Register with Hermes
 
 After installing, set cashew as the active memory provider:
@@ -157,7 +189,13 @@ hermes memory status
 If Cashew is inactive in a profile (for example after `hermes memory off`,
 switching memory providers, or disabling the plugin), reconcile any existing
 profile-owned sleep cron job and generated script in place without re-enabling
-Cashew:
+Cashew. In the Python environment that owns the wheel, run:
+
+```bash
+python -m hermes_cashew.cron_reconcile --hermes-home "$HERMES_HOME"
+```
+
+From a source checkout or editable install, use the source module instead:
 
 ```bash
 python -m plugins.memory.cashew.cron_reconcile --hermes-home "$HERMES_HOME"
@@ -640,15 +678,11 @@ Tests require no network access and mock the embedding model automatically
 
 ## Architecture Notes
 
-The plugin uses a dual-path loading strategy to support both `pip install -e .`
-(development) and `hermes plugins install` (flat-entry loader):
-
-- **pip / test path**: Python's namespace package mechanism resolves
-  `plugins.memory.cashew` to `plugins/memory/cashew/__init__.py` via `sys.path`
-- **flat-entry path**: Hermes loads `~/.hermes/plugins/cashew/__init__.py` as
-  `_hermes_user_memory.cashew`. The root `__init__.py` detects this context
-  and exec's the nested implementation with `sys.modules` patched so relative
-  imports resolve correctly
+Hermes-managed directory installs load the root `__init__.py`, which exposes
+the implementation under `plugins/memory/cashew/`. Editable installs and tests
+can still import `plugins.memory.cashew` from the source tree. Wheels package
+that same implementation as `hermes_cashew`, outside Hermes' own `plugins`
+package, and declare `cashew` in `hermes_agent.memory_providers`.
 
 ## License
 

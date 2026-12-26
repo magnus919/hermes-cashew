@@ -165,14 +165,17 @@ pip install -e .                        # minimal install fallback
 
 ### Dev Install Quirks
 
-Hermes runs from `~/.hermes/hermes-agent/venv/`. For dev installs in that venv, a symlink is needed:
+Hermes runs from `~/.hermes/hermes-agent/venv/`. For editable dev installs in
+that venv, a symlink is needed:
 
 ```bash
 ~/.hermes/hermes-agent/venv/bin/python3 -m pip install -e ".[dev]"
 ln -sf "$PWD/plugins/memory/cashew" ~/.hermes/hermes-agent/plugins/memory/cashew
 ```
 
-End users who install via `hermes plugins install` are not affected — directory-based loading bypasses the entry point.
+End users who install via `hermes plugins install` are not affected.
+Owner-managed wheels on Hermes v1.1.0 use the `hermes_agent.memory_providers`
+entry point and the wheel-only `hermes_cashew` package; no symlink is needed.
 
 CI runs the complete suite with `pytest -vs` and `HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1`. Log-scan fails if `Downloading.*MiniLM` appears.
 

@@ -144,13 +144,15 @@ Hermes preserve a manually installed wheel across a managed environment
 rebuild.
 
 When upgrading a wheel installed with the old development symlink workaround,
-stop the old Hermes process cleanly, remove only that workaround symlink, and
-keep the profile's Cashew configuration and database. Start Hermes with the
-new wheel environment. A real directory install takes precedence over the
-wheel, so installing both does not switch an existing managed install to the
-wheel. If a crash left an old `cashew-sleep-cycle` job behind, verify its
-identity and remove it before starting the new installation. The old
-unmarked job cannot be safely adopted automatically.
+stop the old Hermes process and scheduler cleanly and back up the profile's
+Cashew configuration and database. If an unmarked job remains, keep the
+scheduler stopped and review the
+[legacy cron migration procedure](docs/cron-upgrade.md#migrate-an-unmarked-sleep-job)
+before removing the workaround or restarting. Its managed-install commands
+are specific to that install path. Do not assume the wheel adopts or pauses
+an unmarked job. Once any ownership conflict is resolved, remove only the
+workaround symlink and start Hermes with the new wheel environment. A real
+directory install still takes precedence over the wheel.
 
 ## Register with Hermes
 

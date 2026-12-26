@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List
 from . import embedding_compat as _embedding_compat
 from .admission import (
     OperationAdmissionError,
+    OperationAdmissionTimeoutError,
     admit_operation,
     current_admission,
 )
@@ -288,14 +289,9 @@ def _bind_upstream_embedding(
     *,
     cache_path: pathlib.Path | None = None,
     cache_disabled: bool = False,
+    owner_key: object = None,
 ) -> EmbeddingSupervisor | None:
-    """Bind one active profile to the owned child embedding service.
-
-    This deliberately publishes the three pinned upstream compatibility shims
-    only after the supervisor owns the process boundary, completes its child
-    handshake, and opens the profile-scoped cache.  A rejected profile therefore
-    cannot alter the active profile's upstream globals.
-    """
+    """Prepare a generation-bound service under the supplied owner scope."""
     try:
         from ._vendor.core import config, embedding_service  # noqa: F401
     except ImportError:
@@ -315,6 +311,7 @@ def _bind_upstream_embedding(
         device=selected_device,
         dimension=expected_dim,
         cache_dir=cache_path.parent / "model-cache",
+        owner_key=owner_key,
     )
     try:
         # Starting every model, including known ones, is intentional: the child
@@ -347,7 +344,6 @@ def _bind_upstream_embedding(
             cache_path=cache_path,
             model=model_name,
             dimension=dim,
-            expected_dimension=expected_dim,
         )
     except Exception:
         supervisor.close()
@@ -588,6 +584,7 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
         # may still use upstream BFS when that optional extension is absent.
         self._embedding_identity_ready = False
         self._embedding_supervisor: EmbeddingSupervisor | None = None
+        self._embedding_owner_key = object()
         # Optional diagnostics are explicitly enabled and owned by this
         # provider generation. It is closed only after accepted workers drain.
         self._sentry_telemetry: SentryTelemetry | None = None
@@ -846,6 +843,7 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                     self._cache_writes_disabled,
                     self._sqlite_policy_reason,
                 ) = _sqlite_profile_policy(self._db_path)
+                journal_bootstrap_contended = False
                 if self._read_only_mode:
                     # Existing WAL on an affected runtime is never opened by
                     # Cashew's write-capable upstream APIs. Keyword recall
@@ -866,7 +864,13 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                                 self._config.embedding_model
                             ),
                         )
-                    except (MaintenanceLockAcquisitionError, OperationAdmissionError):
+                    except (
+                        MaintenanceLockAcquisitionError,
+                        OperationAdmissionError,
+                    ) as exc:
+                        journal_bootstrap_contended = isinstance(
+                            exc, OperationAdmissionTimeoutError
+                        )
                         self._sqlite_bootstrap_failed = True
                         self._cache_writes_disabled = True
                         self._sqlite_policy_reason = "journal_bootstrap_unavailable"
@@ -879,6 +883,7 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                         self._config.embedding_device,
                         cache_path=self._embedding_cache_path,
                         cache_disabled=self._cache_writes_disabled,
+                        owner_key=self._embedding_owner_key,
                     )
                     self._embedding_generation = getattr(
                         self._embedding_supervisor, "generation", None
@@ -973,7 +978,10 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                     # mutation and embedding-backed retrieval are fail-closed
                     # until a later successful initialize.
                     self._vector_available = False
-                    self._suspend_sleep_cron()
+                    # Lease contention does not invalidate a healthy peer's
+                    # profile-owned job. The job verifies identity on execution.
+                    if not journal_bootstrap_contended:
+                        self._suspend_sleep_cron()
                     self._close_embedding_runtime(self._embedding_supervisor)
                 if not self._read_only_mode:
                     self._retriever = ContextRetriever(db_path=str(self._db_path))
@@ -2929,6 +2937,20 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
             release_provider_scrub_filters()
             self._log_scrub_acquired = False
 
+    def _publish_prefetch_context(
+        self,
+        context: str,
+        db_path: pathlib.Path,
+        ledger: OutcomeLedger,
+        generation: int,
+    ) -> str:
+        with self._sync_state_lock:
+            if self._db_path == db_path and self._outcome_current_locked(
+                ledger, generation
+            ):
+                return context
+            return ""
+
     def prefetch(  # noqa: C901 - retrieval fallback branches preserve the adapter contract
         self,
         query: str,
@@ -2983,8 +3005,11 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                         len(cue),
                         len(query),
                     )
-                    return self._format_context(
+                    context = self._format_context(
                         copy.deepcopy(list(warm_result.nodes[: identity.recall_limit]))
+                    )
+                    return self._publish_prefetch_context(
+                        context, db_path, ledger, generation
                     )
                 cue_words = set(w for w in cue_lower.split() if len(w) > 3)
                 query_words = set(w for w in query_lower.split() if len(w) > 3)
@@ -2994,8 +3019,11 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                         len(cue),
                         len(query),
                     )
-                    return self._format_context(
+                    context = self._format_context(
                         copy.deepcopy(list(warm_result.nodes[: identity.recall_limit]))
+                    )
+                    return self._publish_prefetch_context(
+                        context, db_path, ledger, generation
                     )
             logger.info(
                 "prefetch warm cache MISS (%d cue(s) in cache) — falling through to cold retrieval",
@@ -3028,6 +3056,13 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
             keyword_failed = False
             try:
                 with self._operation_admission() as admission:
+                    # Admission can wait while this instance is stopped and
+                    # initialized again, even against the same profile.
+                    with self._sync_state_lock:
+                        if not self._outcome_current_locked(ledger, generation):
+                            return ""
+                    if admission.graph_path != db_path.resolve(strict=False):
+                        return ""
                     try:
                         results = _retrieve_with_embedding_wait(
                             db_path=str(db_path),

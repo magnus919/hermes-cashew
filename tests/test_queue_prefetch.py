@@ -7,12 +7,16 @@ import logging
 import queue
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
+import plugins.memory.cashew as provider_module
 from plugins.memory.cashew import CashewMemoryProvider
+from plugins.memory.cashew.admission import current_admission
 from plugins.memory.cashew.config import CashewConfig
 from plugins.memory.cashew.metrics import _METRICS
 
@@ -33,12 +37,116 @@ def _provider_with_mock_config(tmp_path):
     return provider
 
 
+@pytest.mark.parametrize("same_profile", [False, True])
+@pytest.mark.parametrize(
+    "query", ["postcard count collection", "collection with postcard tally"]
+)
+def test_warm_prefetch_does_not_publish_after_reinitialize(
+    tmp_path, monkeypatch, same_profile, query
+):
+    first_home = tmp_path / "a"
+    next_home = first_home if same_profile else tmp_path / "b"
+    provider = CashewMemoryProvider()
+    formatting = threading.Event()
+    resume = threading.Event()
+    format_context = provider._format_context
+    touch = MagicMock()
+    monkeypatch.setattr(provider, "_update_access_metrics", touch)
+
+    def delayed_format(nodes):
+        output = format_context(nodes)
+        if threading.current_thread() is not threading.main_thread():
+            formatting.set()
+            assert resume.wait(5)
+        return output
+
+    monkeypatch.setattr(provider, "_format_context", delayed_format)
+    cue = "postcard count collection"
+    try:
+        provider.initialize("same-session", hermes_home=str(first_home))
+        assert provider._embedding_identity_ready
+        _stage_prefetch_result(
+            provider, [cue], [{"id": "old", "content": "snapshot-a"}]
+        )
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            call = pool.submit(provider.prefetch, query, session_id="same-session")
+            try:
+                assert formatting.wait(5)
+                provider.shutdown()
+                provider.initialize("same-session", hermes_home=str(next_home))
+                assert provider._embedding_identity_ready
+                _stage_prefetch_result(
+                    provider, [cue], [{"id": "new", "content": "snapshot-b"}]
+                )
+            finally:
+                resume.set()
+            assert call.result(timeout=5) == ""
+        assert "snapshot-b" in provider.prefetch(query, session_id="same-session")
+        touch.assert_not_called()
+    finally:
+        provider.shutdown()
+
+
 def _half_state_provider():
     """Create a provider in half-state (_config is None)."""
     provider = CashewMemoryProvider()
     provider._config = None
     provider._db_path = None
     return provider
+
+
+@pytest.mark.parametrize("same_profile", [False, True])
+def test_foreground_prefetch_does_not_use_reinitialized_admission(
+    tmp_path, monkeypatch, same_profile
+):
+    first_home = tmp_path / "a"
+    next_home = first_home if same_profile else tmp_path / "b"
+    provider = CashewMemoryProvider()
+    reached_admission = threading.Event()
+    resume = threading.Event()
+    admissions = []
+    reads = []
+    real_admission = provider._operation_admission
+
+    @contextmanager
+    def delayed_admission(**kwargs):
+        if threading.current_thread() is threading.main_thread():
+            with real_admission(**kwargs) as token:
+                yield token
+            return
+        reached_admission.set()
+        assert resume.wait(5.0)
+        with real_admission(**kwargs) as token:
+            admissions.append(token)
+            yield token
+
+    def retrieve(**kwargs):
+        reads.append((kwargs["db_path"], current_admission()))
+        return []
+
+    monkeypatch.setattr(provider_module, "_retrieve_with_embedding_wait", retrieve)
+    try:
+        provider.initialize("old", hermes_home=str(first_home))
+        assert provider._embedding_identity_ready
+        old_supervisor = provider._embedding_supervisor
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with monkeypatch.context() as patch:
+                patch.setattr(provider, "_operation_admission", delayed_admission)
+                recall = pool.submit(provider.prefetch, "synthetic recall")
+                try:
+                    assert reached_admission.wait(5.0)
+                    provider.shutdown()
+                    provider.initialize("new", hermes_home=str(next_home))
+                    assert provider._embedding_identity_ready
+                finally:
+                    resume.set()
+                assert recall.result(timeout=5.0) == ""
+        assert admissions[0].graph_path == provider._db_path.resolve()
+        assert admissions[0].supervisor is provider._embedding_supervisor
+        assert admissions[0].supervisor is not old_supervisor
+        assert reads == []
+    finally:
+        provider.shutdown()
 
 
 def _stage_prefetch_result(

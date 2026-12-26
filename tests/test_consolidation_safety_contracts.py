@@ -90,3 +90,29 @@ def test_configured_model_and_profile_are_forwarded(
     assert captured["journal_policy"] == "preserve"
     assert captured["limit"] == 7
     assert captured["max_edges"] == 3
+    assert "auto_embed" not in captured
+
+
+@pytest.mark.parametrize("use_worker", [False, True])
+def test_adapter_disables_optional_local_encoder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, use_worker: bool
+) -> None:
+    db_path = _brain(tmp_path)
+    seen: dict[str, Any] = {}
+
+    def candidate_upstream(*, auto_embed: bool = True, **kwargs: Any) -> dict[str, Any]:
+        seen.update(kwargs, auto_embed=auto_embed)
+        return {"status": "completed"}
+
+    client = _EmbeddingClient() if use_worker else None
+    monkeypatch.setattr(sleep_adapter, "_upstream_run_sleep_cycle", candidate_upstream)
+    result = sleep_adapter.run_sleep_cycle(
+        str(db_path), embedding_model=MODEL, embedding_client=client
+    )
+
+    assert result == {"status": "completed"}
+    assert seen["auto_embed"] is False
+    assert seen["embedding_client"] is client
+    assert seen["embedding_model"] == (MODEL if use_worker else None)
+    assert seen["expected_dimension"] == (DIMENSION if use_worker else None)
+    assert seen["journal_policy"] == "preserve"

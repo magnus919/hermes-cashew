@@ -126,7 +126,10 @@ adapter's migration guards remain the shipped
 compatibility boundary. Read-only integrity inspection with explicit repair
 delegation is part of the provider boundary. Repair reports backup,
 postcondition, rollback, and mutation uncertainty (`mutation_uncertain`) outcomes
-to the operator.
+to the operator. If the engine cannot confirm a savepoint rollback, the
+operator workflow rolls back the entire repair instead of committing it. If that
+rollback cannot be confirmed, the report marks recovery as required and retains
+the verified backup.
 
 ## Logs
 

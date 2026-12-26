@@ -977,7 +977,7 @@ def _repair_failure(
     backup_path: pathlib.Path | None = None,
     rolled_back: bool = False,
     committed: bool | None = False,
-    mutated: bool = False,
+    mutated: bool | None = False,
     mutation_uncertain: bool = False,
     recovery_required: bool = False,
 ) -> dict[str, Any]:
@@ -1230,6 +1230,39 @@ def apply_integrity_repairs(
     return result
 
 
+def _rollback_rejected_repair(
+    connection: sqlite3.Connection,
+    repair: dict[str, Any],
+    backup_path: pathlib.Path,
+) -> dict[str, Any]:
+    reason = str(
+        repair.get(
+            "reason",
+            "upstream_mutation_uncertain"
+            if repair.get("mutation_uncertain")
+            else "repair_failed",
+        )
+    )
+    rolled_back = False
+    try:
+        if connection.in_transaction:
+            connection.rollback()
+            rolled_back = not connection.in_transaction
+    except Exception:
+        logger.warning("Cashew operator integrity rollback failed")
+    failure = _repair_failure(
+        reason if rolled_back else "operator_rollback_unverified",
+        backup_path=backup_path,
+        rolled_back=rolled_back,
+        committed=False if rolled_back else None,
+        mutated=False if rolled_back else None,
+        mutation_uncertain=not rolled_back,
+        recovery_required=not rolled_back,
+    )
+    failure["repair"] = repair
+    return failure
+
+
 def _apply_profile_repairs(
     db_path: pathlib.Path,
     *,
@@ -1306,15 +1339,11 @@ def _apply_profile_repairs(
                 batch_size=batch_size,
                 max_items=max_items,
             )
-            if repair_result.get("status") not in {"completed", "partial"}:
-                connection.rollback()
-                failure = _repair_failure(
-                    str(repair_result.get("reason", "repair_failed")),
-                    backup_path=backup_path,
-                    rolled_back=True,
-                )
-                failure["repair"] = repair_result
-                return failure
+            # In-transaction inspection cannot validate a failed savepoint rollback.
+            if repair_result.get("mutation_uncertain") or repair_result.get(
+                "status"
+            ) not in {"completed", "partial"}:
+                return _rollback_rejected_repair(connection, repair_result, backup_path)
             before_commit = inspect_integrity(
                 connection,
                 expected_model=expected_model,

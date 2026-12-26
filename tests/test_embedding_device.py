@@ -437,7 +437,9 @@ def test_pinned_upstream_shims_are_bounded_and_have_retirement_provenance(
         "core.embedding_service._default_service",
         "core.embedding_service._KNOWN_DIMS[model]",
     )
-    source = inspect.getsource(cashew_module._bind_upstream_embedding)
+    from plugins.memory.cashew.embedding_compat import publish_embedding_binding
+
+    source = inspect.getsource(publish_embedding_binding)
     assert "reset_default_service" not in source
     assert "DEFAULT_MODEL" not in source
     assert "EMBEDDING_DIM" not in source
@@ -521,33 +523,27 @@ def test_pinned_upstream_shims_are_bounded_and_have_retirement_provenance(
         not call.args and not call.keywords for call in model_calls
     )
 
-    def assigned_target(target: ast.expr) -> str | None:
-        def dotted(node: ast.expr) -> str | None:
-            if isinstance(node, ast.Name):
-                return node.id
-            if isinstance(node, ast.Attribute):
-                parent = dotted(node.value)
-                return f"{parent}.{node.attr}" if parent else None
-            return None
+    attributes = {"embedding_model", "_KNOWN_DIMS", "_default_service"}
 
-        if isinstance(target, ast.Attribute):
-            return dotted(target)
+    def assigned_target(target: ast.expr) -> str | None:
         if isinstance(target, ast.Subscript):
-            base = dotted(target.value)
-            return f"{base}[model]" if base else None
+            attribute = assigned_target(target.value)
+            return f"{attribute}[item]" if attribute is not None else None
+        if isinstance(target, ast.Attribute) and target.attr in attributes:
+            return target.attr
         return None
 
     shim_writes = [
-        assigned_target(target)
-        for source_path in Path(cashew_module.__file__).parent.glob("*.py")
-        for node in ast.walk(ast.parse(source_path.read_text()))
-        if isinstance(node, (ast.Assign, ast.AnnAssign))
-        for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
-        if (assigned_target(target) or "").startswith(("_config.", "_service."))
+        (source_path.name, attribute)
+        for source_path in Path(cashew_module.__file__).parent.rglob("*.py")
+        if "_vendor" not in source_path.parts
+        for node in ast.walk(ast.parse(source_path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.expr)
+        and isinstance(getattr(node, "ctx", None), (ast.Store, ast.Del))
+        if (attribute := assigned_target(node)) is not None
     ]
-    assert len(shim_writes) == 3
-    assert set(shim_writes) == {
-        "_config.config.embedding_model",
-        "_service._KNOWN_DIMS[model]",
-        "_service._default_service",
-    }
+    assert sorted(shim_writes) == [
+        ("embedding_compat.py", "_KNOWN_DIMS[item]"),
+        ("embedding_compat.py", "_default_service"),
+        ("embedding_compat.py", "embedding_model"),
+    ]

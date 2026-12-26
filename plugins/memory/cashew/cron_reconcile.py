@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import pathlib
+import stat
 import sys
 import tempfile
 from collections.abc import Iterator
@@ -138,10 +139,26 @@ def owns_job(job: dict[str, Any], profile_id: str) -> bool:
     )
 
 
-def has_unowned_script_reference(
+def is_private_script_path(script_dest: pathlib.Path) -> bool:
+    """Reject visible aliases of this profile's generated script."""
+    try:
+        parent = script_dest.parent.lstat()
+        if not stat.S_ISDIR(parent.st_mode) or script_dest.parent.is_mount():
+            return False
+        file = script_dest.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return stat.S_ISREG(file.st_mode) and file.st_nlink == 1
+
+
+def has_script_ownership_conflict(
     jobs: list[dict[str, Any]], script_dest: pathlib.Path, profile_id: str
 ) -> bool:
-    """Check the generated script's references without changing job ownership."""
+    """Check the paths and known references without changing job ownership."""
+    if not is_private_script_path(script_dest):
+        return True
     script_dir = script_dest.parent.resolve()
     target = script_dest.resolve()
     folded_target = str(target).casefold()
@@ -263,7 +280,7 @@ def reconcile_existing_sleep_cron(
         existing = [
             job for job in list_jobs(include_disabled=True) if isinstance(job, dict)
         ]
-        if has_unowned_script_reference(existing, script_dest, profile_id):
+        if has_script_ownership_conflict(existing, script_dest, profile_id):
             return {
                 "status": "failed",
                 "reason": "cron_ownership_conflict",

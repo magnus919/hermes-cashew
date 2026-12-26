@@ -674,8 +674,9 @@ def test_initialize_failure_restores_legacy_vec_before_wrapper_migration(
         provider.shutdown()
 
 
+@pytest.mark.parametrize("shared_script", [False, True])
 def test_unresolved_identity_is_keyword_only_and_recovers_after_reinitialize(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, shared_script
 ):
     """Repair failure admits no semantic work, but leaves safe query available."""
     db_path = tmp_path / "cashew" / "brain.db"
@@ -696,8 +697,18 @@ def test_unresolved_identity_is_keyword_only_and_recovers_after_reinitialize(
             "no_agent": True,
             "repeat": None,
         },
-        {"id": "other", "name": "unrelated-job", "script": "other.py"},
+        {
+            "id": "other",
+            "name": "unrelated-job",
+            "script": "./cashew-sleep-cycle.py" if shared_script else "other.py",
+            "enabled": False,
+        },
     ]
+    unowned = jobs[1].copy()
+    script = tmp_path / "scripts/cashew-sleep-cycle.py"
+    script.parent.mkdir()
+    prior_bytes = b"# embedded configuration for the prior model\n"
+    script.write_bytes(prior_bytes)
     created: list[dict] = []
 
     def list_jobs(*, include_disabled: bool = False):
@@ -707,6 +718,7 @@ def test_unresolved_identity_is_keyword_only_and_recovers_after_reinitialize(
     def remove_job(job_id):
         removed.append(job_id)
         jobs[:] = [job for job in jobs if job["id"] != job_id]
+        return True
 
     def create_job(**kwargs):
         created.append(kwargs)
@@ -766,6 +778,8 @@ def test_unresolved_identity_is_keyword_only_and_recovers_after_reinitialize(
         assert provider._embedding_identity_ready is False
         assert provider.health_status()["reason_code"] == "identity_unresolved"
         assert removed == ["cashew"]
+        assert jobs == [unowned] and script.read_bytes() == prior_bytes
+        assert provider._health_cron == ("conflict" if shared_script else "disabled")
         assert provider.prefetch("dimension")
         response = json.loads(
             provider.handle_tool_call("cashew_query", {"query": "dimension"})
@@ -799,6 +813,10 @@ def test_unresolved_identity_is_keyword_only_and_recovers_after_reinitialize(
         "plugins.memory.cashew._vendor.scripts.migrate_embeddings.migrate_embeddings",
         _fake_migrate_to_1024,
     )
+    if shared_script:
+        # The operator resolved the remaining unowned reference before restart.
+        jobs.clear()
+        jobs.append({**unowned, "script": "other.py"})
     monkeypatch.setattr(
         cashew_module, "_retrieve_with_embedding_wait", real_embedding_wait
     )

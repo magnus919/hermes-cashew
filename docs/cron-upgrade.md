@@ -5,12 +5,18 @@ shutdown. The job has no profile ownership tag. A name, script path, and
 cadence are not proof that a job belongs to Cashew.
 
 When Hermes' cron inventory shows an unowned reference to the generated
-`cashew-sleep-cycle.py`, Cashew reports a cron ownership conflict and does
-not rewrite the script or change any job. This includes paused jobs and
+`cashew-sleep-cycle.py`, Cashew reports a cron ownership conflict and normal
+reconciliation does not rewrite the script or change any job. This includes paused jobs and
 conflicts beside an already tagged job. A `~`-relative reference is ambiguous
 because it depends on the scheduler's user home. The old scheduler entry
 is **not** paused automatically. Keep the profile's scheduler stopped until
 you can resolve the conflict safely.
+
+If Cashew cannot establish a valid embedding identity, it separately
+attempts to remove only its own tagged jobs so they cannot run against stale
+settings. It leaves unowned entries and script bytes alone, even then. If
+the conflict remains or suspension cannot be confirmed, stop the scheduler
+before resuming any work on that profile.
 
 ## Migrate an unmarked sleep job
 
@@ -18,6 +24,10 @@ Use this procedure only when you can confirm that the exact job was created
 by the prior Cashew installation for this profile. Do not retag an unknown
 job or a job configured by a user. If there is any shared or ambiguous
 reference, stop and resolve it with the job's owner; do not run the edit below.
+The selected profile must have a private scripts directory and generated
+script. Do not proceed with symlinks, shared mounts, or hardlinked scripts.
+Cashew rejects visible aliases at the selected path; it cannot discover
+another profile or host pointing in from outside the selected tree.
 Do not create, edit, or remove cron jobs from another CLI, the dashboard,
 or automation during this procedure. This guard checks a snapshot during
 normal startup too: Cashew serializes its own reconcilers, not Hermes job
@@ -41,7 +51,7 @@ transaction or promise that the scheduler's files will stay byte-identical.
    Hermes CLI command, including for `PROFILE=default`. A sticky named
    profile can override a bare invocation. Set `HERMES_PYTHON` and
    `HERMES_SOURCE` to the selected installation's interpreter and source, and
-   set `HERMES_HOME` to the independently verified absolute profile path.
+   export `HERMES_HOME` as the independently verified absolute profile path.
    Confirm the explicit profile resolves to that Python home:
 
    ```sh
@@ -60,16 +70,76 @@ transaction or promise that the scheduler's files will stay byte-identical.
 
    Run `hermes --profile "$PROFILE" cron list --all`. Record the exact, full
    job ID, script, cadence, next run, and enabled state. Check that exactly one
-   job references the generated script, including through absolute paths, relative paths,
-   aliases, and monitor scripts. Verify that the job is the expected
+   job references the generated script, including through absolute paths,
+   relative paths, aliases, and monitor scripts. Verify that no other profile
+   uses the selected scripts tree or script, and that the job is the expected
    `cashew-sleep-cycle` no-agent job. Do not select it by name, schedule,
    shortened ID, or timing alone.
-4. With memory and the scheduler stopped, install the intended pinned
-   revision using Hermes' managed plugin command. Confirm the installed
-   revision and keep Hermes scanning enabled; this procedure is not approval
-   to accept a security warning. Do not start the provider yet.
-5. Set `JOB_ID` to the one verified full ID. Change only the prompt using the
-   stock Hermes command:
+4. In a separate disposable Hermes installation, run an unforced managed
+   `hermes plugins install <source> --ref <full-sha> --no-deps --no-enable`
+   for the exact candidate with scanning enabled. Verify the source and full
+   SHA. A dangerous, unknown, or unapproved finding is a stop. A pinned
+   replacement needs `--force --ref`, which also accepts CAUTION; do not use
+   it without an accepted exact preflight or separate maintainer approval
+   for the findings and operation. This procedure is not approval.
+   Before replacing the pin, verify that the selected profile uses Hermes'
+   in-process loading, not hosted plugin isolation. With memory and the
+   scheduler stopped, install the reviewed pin and check its exact SHA and
+   clean checkout. Do not start a memory session.
+5. Set `CANDIDATE_SHA` to the full reviewed commit. Define the check below
+   and run `check_cashew_cron check` **before** editing the prompt. This
+   verifies the installed provider and reconciler origins without invoking
+   reconciliation. A hosted proxy, unexpected origin, or failed check is a
+   stop: keep scheduling paused and use the verified offline recovery path
+   if replacement already happened. Do not retag the job as a fallback.
+
+   ```sh
+   check_cashew_cron() {
+     PYTHONPATH="$HERMES_SOURCE" "$HERMES_PYTHON" -B - "$1" "$CANDIDATE_SHA" <<'PY'
+   import inspect
+   import json
+   import os
+   import subprocess
+   import sys
+   from importlib import import_module
+   from pathlib import Path
+   from plugins.memory import load_memory_provider
+
+   mode, revision = sys.argv[1:]
+   home = Path(os.environ["HERMES_HOME"]).resolve()
+   checkout = home / "plugins/cashew"
+   if subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"],
+                              text=True).strip() != revision:
+       raise SystemExit("Managed checkout does not match the reviewed commit")
+   if subprocess.check_output(["git", "-C", str(checkout), "status", "--porcelain",
+                               "--ignored=matching"], text=True).strip():
+       raise SystemExit("Managed checkout is not clean")
+   implementation = checkout / "plugins/memory/cashew"
+   provider = load_memory_provider("cashew", register_skills=False)
+   if provider is None or Path(inspect.getfile(type(provider))).resolve() != (
+       implementation / "__init__.py"
+   ):
+       raise SystemExit("Hermes did not load the selected in-process provider")
+   module = import_module(f"{type(provider).__module__}.cron_reconcile")
+   if Path(module.__file__).resolve() != implementation / "cron_reconcile.py":
+       raise SystemExit("Hermes loaded an unexpected Cashew reconciler")
+   script = home / "scripts" / module.CRON_SCRIPT_NAME
+   if not script.is_file() or not module.is_private_script_path(script):
+       raise SystemExit("Cashew's generated script is missing or not private")
+   if mode == "check":
+       raise SystemExit(0)
+   if mode != "reconcile":
+       raise SystemExit("Expected check or reconcile")
+   result = module.reconcile_existing_sleep_cron(home)
+   print(json.dumps(result))
+   raise SystemExit(0 if result["status"] == "reconciled" else 1)
+   PY
+   }
+   check_cashew_cron check
+   ```
+
+6. Set `JOB_ID` to the one verified full ID. Change only the prompt and
+   reconcile using the same verified installation:
 
    ```sh
    prompt="$("$HERMES_PYTHON" - <<'PY'
@@ -81,34 +151,9 @@ transaction or promise that the scheduler's files will stay byte-identical.
    token = hashlib.sha256(str(home).encode("utf-8")).hexdigest()[:16]
    print(f"hermes-cashew sleep cycle [{token}]")
    PY
-   )"
-   hermes --profile "$PROFILE" cron edit "$JOB_ID" --prompt "$prompt"
-   ```
-
-6. Use the same Hermes interpreter to load the managed Cashew plugin without
-   starting a memory session. Check that Hermes loaded the replacement from
-   the selected profile before asking Cashew to reconcile:
-
-   ```sh
-   PYTHONPATH="$HERMES_SOURCE" "$HERMES_PYTHON" -B - <<'PY'
-   import json
-   import os
-   from importlib import import_module
-   from pathlib import Path
-   from plugins.memory import load_memory_provider
-
-   home = Path(os.environ["HERMES_HOME"]).resolve()
-   provider = load_memory_provider("cashew", register_skills=False)
-   if provider is None:
-       raise SystemExit("Hermes could not load Cashew")
-   module = import_module(f"{type(provider).__module__}.cron_reconcile")
-   expected = home / "plugins/cashew/plugins/memory/cashew/cron_reconcile.py"
-   if Path(module.__file__).resolve() != expected:
-       raise SystemExit("Hermes loaded an unexpected Cashew installation")
-   result = module.reconcile_existing_sleep_cron(home)
-   print(json.dumps(result))
-   raise SystemExit(0 if result["status"] == "reconciled" else 1)
-   PY
+   )" &&
+   hermes --profile "$PROFILE" cron edit "$JOB_ID" --prompt "$prompt" &&
+   check_cashew_cron reconcile
    ```
 
    Require `status: reconciled` and the same job ID. Check that the script was
@@ -139,6 +184,6 @@ procedure does not qualify a live named-profile or default-home import.
 
 The stock import rehearsal is limited to a disposable system-user home
 with a separate, configured default Hermes home and a single synthetic
-Hermes root outside the named-profile tree. In that layout the backup and
+Hermes root outside the entire default Hermes home. In that layout the backup and
 restore roots match, and Hermes reports that it leaves the gateway service
 alone. This is not a recipe for restoring a production profile.

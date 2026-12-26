@@ -82,7 +82,7 @@ from .config import (
 from .cron_reconcile import (
     CRON_JOB_NAME,
     CRON_SCRIPT_NAME,
-    has_unowned_script_reference,
+    has_script_ownership_conflict,
     installation_marker,
     owns_job,
     profile_cron_lock,
@@ -1199,7 +1199,7 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                     for job in list_jobs(include_disabled=True)
                     if isinstance(job, dict)
                 ]
-                if has_unowned_script_reference(existing, script_dest, profile_id):
+                if has_script_ownership_conflict(existing, script_dest, profile_id):
                     self._sleep_cron_job_id = None
                     with self._sync_state_lock:
                         self._health_cron = "conflict"
@@ -1293,20 +1293,29 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                     for job in list_jobs(include_disabled=True)
                     if isinstance(job, dict)
                 ]
-                if has_unowned_script_reference(existing, script_dest, profile_id):
+                if has_script_ownership_conflict(existing, script_dest, profile_id):
                     cron_state = "conflict"
                     logger.warning(
-                        "sleep: cron ownership conflict; existing jobs and script left unchanged"
+                        "sleep: cron ownership conflict; unowned jobs and script left unchanged; "
+                        "stop scheduling until the conflict is resolved"
                     )
-                    return
                 for job in existing:
                     if owns_job(job, profile_id):
                         job_id = job.get("id")
-                        if isinstance(job_id, str):
-                            remove_job(job_id)
+                        if (
+                            not isinstance(job_id, str)
+                            or not job_id
+                            or sum(other.get("id") == job_id for other in existing) != 1
+                            or not remove_job(job_id)
+                        ):
+                            cron_state = "failed"
+                            logger.warning(
+                                "sleep: could not confirm owned cron suspension"
+                            )
         except ImportError:
-            pass
+            cron_state = "unavailable"
         except Exception:
+            cron_state = "failed"
             logger.warning("sleep: failed to suspend unresolved identity cron")
         finally:
             self._sleep_cron_job_id = None

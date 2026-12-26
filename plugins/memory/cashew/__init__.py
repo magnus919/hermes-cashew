@@ -14,7 +14,7 @@ import re
 import sqlite3
 import threading
 import time
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, cast
 
 from . import embedding_compat as _embedding_compat
 from .admission import (
@@ -2666,12 +2666,15 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
         # The public end_session API re-extracts and links, unlike a node insert.
         from ._vendor.core.session import _create_node
 
-        return _create_node(
-            db_path=db_path,
-            content=content,
-            node_type=node_type,
-            session_id="pre_compress",
-            domain=domain,
+        return cast(
+            str,
+            _create_node(
+                db_path=db_path,
+                content=content,
+                node_type=node_type,
+                session_id="pre_compress",
+                domain=domain,
+            ),
         )
 
     def on_session_end(self, messages: list) -> None:

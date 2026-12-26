@@ -35,16 +35,21 @@ run does not rebuild or fall back to different files.
    Both writers compare the current tag attempt's files with the qualification
    before writing. After the slow verification steps, they check the managed
    and package approvals against the same fresh tracker read. GitHub repeats
-   that check after draft creation, before each upload, and before making the
-   draft public. The credentialless final check verifies the same exact tag
-   object from the original push, not only the commit it points to.
+   that check after draft creation, before each upload, and after confirming
+   the final draft snapshot before making it public. Each of those checks
+   first confirms that the selected managed attempt is still current and
+   successful, without downloading the admission archive again. Only the
+   exact tag object check follows the final approval check before the publish
+   request. The credentialless final check verifies the same exact tag object
+   from the original push, not only the commit it points to.
 
 To revoke, personally post `CASHEW RELEASE QUALIFICATION REVOCATION v1`
 followed by one JSON object with only `approval_url` (the comment permalink).
 Keep the revocation visible and withdraw the original receipt by deleting or
 minimizing it. The workflow sees current comment state, not a permanent audit
 history: deleting the revocation or editing away its marker can hide it.
-The last comment and ref checks and the following writes are not atomic.
+The draft, managed run, comment, and ref reads are not atomic with one
+another or with the following writes.
 Editing, deleting, minimizing, or adding a second qualification record for the
 same candidate stops promotion. Do not substitute a later approval into a run,
 move the tag, overwrite assets, or retry only failed publisher jobs. If either

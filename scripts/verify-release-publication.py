@@ -39,7 +39,13 @@ UPGRADE_GUIDE = "docs/cron-upgrade.md"
 UPGRADE_ANCHOR = "migrate-an-unmarked-sleep-job"
 CommentCheck = Callable[[list[dict[str, Any]]], None]
 PromotionCheck = tuple[str | None, CommentCheck]
-ManagedEvidence = tuple[bytes, datetime]
+
+
+class ManagedEvidence(NamedTuple):
+    payload: bytes
+    cutoff: datetime
+    run_id: int
+    attempt: int
 
 
 class File(NamedTuple):
@@ -519,7 +525,20 @@ def verify_managed(stage: str, *, defer: bool = False) -> ManagedEvidence | None
     if not defer:
         return None
     evidence = json.loads(result.stdout)
-    return evidence["payload"].encode(), datetime.fromisoformat(evidence["cutoff"])
+    verdict = evidence["verdict"]
+    require(
+        verdict == os.environ["EXPECTED_MANAGED_VERDICT"]
+        and re.fullmatch(r"[1-9][0-9]{0,18}:[1-9][0-9]{0,18}:[1-9][0-9]{0,18}", verdict)
+        is not None,
+        "invalid prepared managed verdict identity",
+    )
+    run_id, attempt, _ = map(int, verdict.split(":"))
+    return ManagedEvidence(
+        evidence["payload"].encode(),
+        datetime.fromisoformat(evidence["cutoff"]),
+        run_id,
+        attempt,
+    )
 
 
 def promotion_api(url: str) -> dict[str, Any]:
@@ -571,11 +590,27 @@ def verify_writer_approvals(
 
     if managed is None:
         raise ValueError("missing prepared managed approval evidence")
-    payload, cutoff = managed
+    current = promotion_api(f"{GITHUB_API}/actions/runs/{managed.run_id}")
+    require(
+        type(current["id"]) is int
+        and current["id"] == managed.run_id
+        and type(current["run_attempt"]) is int
+        and current["run_attempt"] == managed.attempt
+        and current["head_sha"] == sha
+        and current["head_branch"] == "main"
+        and current["event"] == "workflow_dispatch"
+        and current["repository"]["full_name"] == REPO
+        and current["head_repository"]["full_name"] == REPO
+        and current["status"] == "completed"
+        and current["conclusion"] == "success",
+        f"managed run {managed.run_id}, attempt {managed.attempt}, changed or is no longer successful",
+    )
     _, confirm = promotion
-    # Use the same final tracker read for both approvals, after artifact I/O.
+    # Check the shared tracker after artifact and current-attempt I/O.
     comments = approval_comments()
-    verify_evidence(payload, sha, comments, datetime.now(timezone.utc), cutoff)
+    verify_evidence(
+        managed.payload, sha, comments, datetime.now(timezone.utc), managed.cutoff
+    )
     confirm(comments)
 
 
@@ -735,7 +770,6 @@ def publish_draft(
     require_default_head(sha)
     promotion = require_promoted_files(tag, sha, directory, expected)
     require_unique_release(tag, release_id)
-    verify_writer_approvals(sha, managed, promotion)
     current = github_json(endpoint)
     require_release(current, release_id, tag, draft=True)
     require(
@@ -743,6 +777,7 @@ def publish_draft(
         "GitHub draft changed after asset verification",
     )
     require_release_notes(current, tag, sha, notes_digest)
+    verify_writer_approvals(sha, managed, promotion)
     require_writer_tag(tag, sha, promotion)
     published = github_json(endpoint, method="PATCH", body={"draft": False})
     require_release(published, release_id, tag, draft=False)

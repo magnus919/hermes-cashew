@@ -22,6 +22,7 @@ assert SPEC is not None and SPEC.loader is not None
 publication = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(publication)
 require_promoted_files = publication.require_promoted_files
+verify_managed = publication.verify_managed
 TAG = "v0.11.0"
 SHA = "a" * 40
 WHEEL = "hermes_cashew-0.11.0-py3-none-any.whl"
@@ -871,8 +872,9 @@ def promotion_service(tmp_path, monkeypatch, draft_service):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(promotion, "require_checkout", lambda sha: sha == SHA)
     monkeypatch.setattr(publication, "require_promoted_files", require_promoted_files)
+    monkeypatch.setattr(publication, "verify_managed", verify_managed)
     actions = f"{API}/actions"
-    repo = {"id": promotion.REPOSITORY_ID}
+    repo = {"id": promotion.REPOSITORY_ID, "full_name": publication.REPO}
     tag_object = "b" * 40
     owner = {"__typename": "User", "databaseId": promotion.OWNER_ID}
     record = {
@@ -945,13 +947,28 @@ def promotion_service(tmp_path, monkeypatch, draft_service):
         }
     ).encode()
 
-    def prepared_managed(stage, *, defer):
-        assert stage in {"pypi", "github"} and defer is True
+    def prepared_managed(args, **kwargs):
+        assert args[3].endswith("/verify-managed-release.py")
+        flag, stage, defer = args[4:]
+        assert flag == "--publish" and stage in {"pypi", "github"}
+        assert defer == "--defer-approvals"
+        assert kwargs["check"] is True and kwargs["timeout"] == 120
         calls.append(("managed", stage))
-        return admission, cutoff
+        return publication.subprocess.CompletedProcess(
+            args,
+            0,
+            stdout=json.dumps(
+                {
+                    "payload": admission.decode(),
+                    "cutoff": cutoff.isoformat(),
+                    "verdict": "8:2:9",
+                }
+            ).encode(),
+        )
 
     monkeypatch.setattr(publication, "datetime", Clock)
-    monkeypatch.setattr(publication, "verify_managed", prepared_managed)
+    monkeypatch.setenv("EXPECTED_MANAGED_VERDICT", "8:2:9")
+    monkeypatch.setattr(publication.subprocess, "run", prepared_managed)
     now = {
         "workflow_id": promotion.WORKFLOW_ID,
         "path": promotion.WORKFLOW,
@@ -1015,6 +1032,17 @@ def promotion_service(tmp_path, monkeypatch, draft_service):
         )
     }
     endpoints = {
+        f"{actions}/runs/8": {
+            "id": 8,
+            "run_attempt": 2,
+            "head_sha": SHA,
+            "head_branch": "main",
+            "event": "workflow_dispatch",
+            "repository": repo,
+            "head_repository": repo,
+            "status": "completed",
+            "conclusion": "success",
+        },
         f"{actions}/runs/123": now,
         f"{actions}/runs/123/attempts/2": dict(now),
         f"{actions}/runs/111": prior,
@@ -1310,6 +1338,99 @@ def test_joint_approval_snapshot_follows_slow_verification(
     with pytest.raises(SystemExit, match="HOLD:.*approval|HOLD:.*qualification"):
         cli(*phase, *dist())
     assert not any(action in {"POST", "upload", "PATCH"} for action, *_ in calls)
+
+
+@pytest.mark.parametrize(
+    "change", ["managed revocation", "managed expiry", "promotion revocation"]
+)
+def test_approval_change_during_final_draft_read_stops_patch(
+    promotion_service, monkeypatch, change
+):
+    cli, (dist, upload), _, comments, calls, _, promote = promotion_service
+    promote()
+    upload()
+    cli("--stage-draft", *dist())
+    original = publication.github_json
+    draft_reads = 0
+
+    def github_json(url, **kwargs):
+        nonlocal draft_reads
+        result = original(url, **kwargs)
+        if url == f"{API}/releases/42" and kwargs.get("method", "GET") == "GET":
+            draft_reads += 1
+            if draft_reads == 2:
+                revoke_qualification(comments, change)
+        return result
+
+    monkeypatch.setattr(publication, "github_json", github_json)
+    with pytest.raises(
+        SystemExit, match=r"HOLD:.*(approval|qualification).*already public"
+    ):
+        cli("--publish-draft", "42", *dist())
+    assert draft_reads == 2
+    assert not any(action == "PATCH" for action, *_ in calls)
+
+
+@pytest.mark.parametrize(
+    ("when", "phase", "writes"),
+    [
+        ("issued artifact", ("--prepare-pypi",), []),
+        ("issued artifact", ("--stage-draft",), []),
+        ("draft POST", ("--stage-draft",), ["POST"]),
+        ("first upload", ("--stage-draft",), ["POST", "upload"]),
+        ("final draft GET", ("--publish-draft", "42"), []),
+    ],
+)
+@pytest.mark.parametrize(
+    "new_state",
+    [
+        {"run_attempt": 3},
+        {"status": "queued", "conclusion": None},
+        {"conclusion": "failure"},
+    ],
+)
+def test_managed_run_change_at_writer_boundary_blocks_further_writes(
+    promotion_service, monkeypatch, when, phase, writes, new_state
+):
+    cli, (dist, upload), api, _, calls, _, promote = promotion_service
+    promote()
+    upload()
+    if phase[0] == "--publish-draft":
+        cli("--stage-draft", *dist())
+    calls.clear()
+    original_json = publication.github_json
+    original_request = publication.github_request
+    draft_reads = 0
+
+    def change_run():
+        api[f"{API}/actions/runs/8"].update(new_state)
+
+    def github_json(url, **kwargs):
+        nonlocal draft_reads
+        result = original_json(url, **kwargs)
+        method = kwargs.get("method", "GET")
+        if url == f"{API}/releases/42" and method == "GET":
+            draft_reads += 1
+            if when == "final draft GET" and draft_reads == 2:
+                change_run()
+        if (when == "issued artifact" and url == f"{API}/actions/artifacts/555") or (
+            when == "draft POST" and method == "POST"
+        ):
+            change_run()
+        return result
+
+    def github_request(*args, **kwargs):
+        yield from original_request(*args, **kwargs)
+        if when == "first upload" and kwargs.get("upload"):
+            change_run()
+
+    monkeypatch.setattr(publication, "github_json", github_json)
+    monkeypatch.setattr(publication, "github_request", github_request)
+    with pytest.raises(SystemExit, match="HOLD:.*managed run .* changed"):
+        cli(*phase, *dist())
+    assert [
+        action for action, *_ in calls if action in {"POST", "upload", "PATCH"}
+    ] == writes
 
 
 @pytest.mark.parametrize("when", ["draft POST", "first upload"])

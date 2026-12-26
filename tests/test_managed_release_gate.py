@@ -421,6 +421,7 @@ def test_deferred_joint_recheck_only_hands_off_exact_evidence(
     assert json.loads(capsys.readouterr().out) == {
         "payload": publication["evidence"].decode(),
         "cutoff": cutoff.isoformat(),
+        "verdict": "8:2:9",
     }
     assert not (tmp_path / "outputs").exists()
     assert publication["api_calls"] == [

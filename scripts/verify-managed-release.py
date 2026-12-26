@@ -276,6 +276,7 @@ def main() -> None:
             check_admission=collect if args.defer_approvals else None,
         )
         if args.defer_approvals:
+            evidence["verdict"] = verdict
             print(json.dumps(evidence))
             return
         print(f"{checkout}: release attempt {attempt}, managed verdict {verdict}")

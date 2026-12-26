@@ -288,14 +288,9 @@ def _bind_upstream_embedding(
     *,
     cache_path: pathlib.Path | None = None,
     cache_disabled: bool = False,
+    owner_key: object = None,
 ) -> EmbeddingSupervisor | None:
-    """Bind one active profile to the owned child embedding service.
-
-    This deliberately publishes the three pinned upstream compatibility shims
-    only after the supervisor owns the process boundary, completes its child
-    handshake, and opens the profile-scoped cache.  A rejected profile therefore
-    cannot alter the active profile's upstream globals.
-    """
+    """Prepare a generation-bound service under the supplied owner scope."""
     try:
         from ._vendor.core import config, embedding_service  # noqa: F401
     except ImportError:
@@ -315,6 +310,7 @@ def _bind_upstream_embedding(
         device=selected_device,
         dimension=expected_dim,
         cache_dir=cache_path.parent / "model-cache",
+        owner_key=owner_key,
     )
     try:
         # Starting every model, including known ones, is intentional: the child
@@ -347,7 +343,6 @@ def _bind_upstream_embedding(
             cache_path=cache_path,
             model=model_name,
             dimension=dim,
-            expected_dimension=expected_dim,
         )
     except Exception:
         supervisor.close()
@@ -588,6 +583,7 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
         # may still use upstream BFS when that optional extension is absent.
         self._embedding_identity_ready = False
         self._embedding_supervisor: EmbeddingSupervisor | None = None
+        self._embedding_owner_key = object()
         # Optional diagnostics are explicitly enabled and owned by this
         # provider generation. It is closed only after accepted workers drain.
         self._sentry_telemetry: SentryTelemetry | None = None
@@ -879,6 +875,7 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                         self._config.embedding_device,
                         cache_path=self._embedding_cache_path,
                         cache_disabled=self._cache_writes_disabled,
+                        owner_key=self._embedding_owner_key,
                     )
                     self._embedding_generation = getattr(
                         self._embedding_supervisor, "generation", None

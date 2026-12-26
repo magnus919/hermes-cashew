@@ -5,22 +5,49 @@
 # NOT recurse into the nested plugins/memory/cashew/. Therefore the root __init__.py
 # must re-export `register` and `CashewMemoryProvider` from the nested implementation.
 import importlib.util
+import inspect
 import pathlib
+import shutil
 
 
-def test_root_init_reexports_register_and_provider():
-    """Simulates hermes plugins install dropping the repo at $HERMES_HOME/plugins/cashew/.
-    The memory loader reads __init__.py directly; it must re-export register + CashewMemoryProvider."""
-    repo_root = pathlib.Path(__file__).resolve().parents[1]
-    init_path = repo_root / "__init__.py"
-    assert init_path.exists(), f"root __init__.py missing at {init_path}"
-
-    spec = importlib.util.spec_from_file_location("_flat_cashew", init_path)
+def _load(root: pathlib.Path, alias: str):
+    spec = importlib.util.spec_from_file_location(alias, root / "__init__.py")
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    return mod
 
+
+def test_root_init_reexports_register_and_provider():
+    """The Hermes flat loader discovers the nested registration and provider."""
+    mod = _load(pathlib.Path(__file__).resolve().parents[1], "_flat_cashew")
     assert hasattr(mod, "register"), "root __init__.py must re-export register"
-    assert callable(mod.register), f"register must be callable, got {type(mod.register)}"
-    assert hasattr(mod, "CashewMemoryProvider"), "root __init__.py must re-export CashewMemoryProvider"
+    assert callable(mod.register), (
+        f"register must be callable, got {type(mod.register)}"
+    )
+    assert hasattr(mod, "CashewMemoryProvider"), (
+        "root __init__.py must re-export CashewMemoryProvider"
+    )
     assert mod.CashewMemoryProvider().name == "cashew"
+
+
+def test_flat_loader_shares_only_the_same_physical_install(tmp_path):
+    source = pathlib.Path(__file__).resolve().parents[1]
+    installs = [tmp_path / profile / "plugins" / "cashew" for profile in ("a", "b")]
+    for install in installs:
+        shutil.copytree(
+            source / "plugins",
+            install / "plugins",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        shutil.copy2(source / "__init__.py", install / "__init__.py")
+
+    a = _load(installs[0], "_flat_a")
+    again = _load(installs[0], "_flat_a_alias")
+    b = _load(installs[1], "_flat_b")
+    assert a.CashewMemoryProvider is again.CashewMemoryProvider
+    assert a.CashewMemoryProvider is not b.CashewMemoryProvider
+    for module, install in zip((a, b), installs):
+        assert pathlib.Path(
+            inspect.getfile(module.CashewMemoryProvider)
+        ).is_relative_to(install)

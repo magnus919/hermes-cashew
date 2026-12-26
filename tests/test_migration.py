@@ -840,10 +840,9 @@ def test_unresolved_identity_is_keyword_only_and_recovers_after_reinitialize(
             embedding_service as _vendor_embedding_service,  # noqa: F401
         )
 
-        service = core.embedding_service.get_default_service()
-        assert isinstance(service, cashew_module._GenerationBoundEmbeddingService)
-        assert service._supervisor is provider._embedding_supervisor
-        assert service.embed_np(["recovered generation"]).shape == (1, 1024)
+        with provider._operation_admission():
+            service = core.embedding_service.get_default_service()
+            assert service.embed_np(["recovered generation"]).shape == (1, 1024)
 
         extract = json.loads(
             provider.handle_tool_call(

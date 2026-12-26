@@ -16,6 +16,11 @@ import pytest
 
 import plugins.memory.cashew as cashew_module
 from plugins.memory.cashew import embedding_process
+from plugins.memory.cashew.admission import (
+    OperationAdmissionError,
+    admit_operation,
+    install_admission,
+)
 from plugins.memory.cashew.embedding_process import (
     EmbeddingFailure,
     EmbeddingSupervisor,
@@ -113,7 +118,7 @@ def test_bundled_binding_publishes_only_after_cache_setup(
 
     model = "test/negotiated-embedding-model"
     active_service = object()
-    monkeypatch.setattr(config.config, "embedding_model", "previous/model")
+    monkeypatch.setattr(config, "get_embedding_model", lambda: "previous/model")
     monkeypatch.setattr(embedding_service, "_default_service", active_service)
     monkeypatch.setattr(
         embedding_service, "_KNOWN_DIMS", dict(embedding_service._KNOWN_DIMS)
@@ -139,12 +144,20 @@ def test_bundled_binding_publishes_only_after_cache_setup(
     assert supervisor is not None
     try:
         assert supervisor.effective_device == "cpu"
-        assert config.get_embedding_model() == model
-        assert embedding_service.resolve_embedding_dim() == 4
-        service = embedding_service.get_default_service()
-        assert isinstance(service, cashew_module._GenerationBoundEmbeddingService)
-        assert service._service.cache.path == str(cache_path)
-        assert embedding_service.embed("profile marker") == [14.0, 2.0, 3.0, 4.0]
+        with admit_operation(
+            cache_path=cache_path,
+            model=model,
+            embedding_dim=4,
+            supervisor=supervisor,
+            embedding_generation=supervisor.generation,
+        ) as token:
+            assert config.get_embedding_model() == model
+            assert embedding_service.resolve_embedding_dim() == 4
+            service = embedding_service.get_default_service()
+            bound = supervisor._graph_embedding_service
+            assert bound is not None
+            assert bound._service.cache.path == str(cache_path)
+            assert embedding_service.embed("profile marker") == [14.0, 2.0, 3.0, 4.0]
         with pytest.raises(EmbeddingUnavailable) as rejected:
             cashew_module._bind_upstream_embedding(
                 "test/other-model", cache_path=tmp_path / "profile-b" / "cache.db"
@@ -154,10 +167,74 @@ def test_bundled_binding_publishes_only_after_cache_setup(
     finally:
         supervisor.close()
 
-    for text in ("profile marker", "", "other marker"):
-        with pytest.raises(EmbeddingUnavailable) as closed:
-            embedding_service.embed(text)
-        assert closed.value.reason is EmbeddingFailure.CLOSED
+    with install_admission(token):
+        for text in ("profile marker", "", "other marker"):
+            with pytest.raises(OperationAdmissionError):
+                embedding_service.embed(text)
+    with pytest.raises(OperationAdmissionError):
+        embedding_service.embed("")
+
+
+def test_stale_graph_admission_cannot_reach_replacement_without_a_cache(
+    tmp_path: Path, child_python: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from plugins.memory.cashew._vendor.core import embedding_service
+
+    model = "test/same-model"
+    a, b = (tmp_path / "a", tmp_path / "b")
+    a.mkdir()
+    b.mkdir()
+    first = cashew_module._bind_upstream_embedding(
+        model, cache_path=a / "cache.db", cache_disabled=True
+    )
+    assert first is not None
+    try:
+        with admit_operation(
+            graph_path=a / "brain.db",
+            model=model,
+            embedding_dim=4,
+            supervisor=first,
+            embedding_generation=first.generation,
+        ):
+            assert embedding_service.embed("a marker")[0] == 8.0
+            first.close()
+            replacement = cashew_module._bind_upstream_embedding(
+                model, cache_path=b / "cache.db", cache_disabled=True
+            )
+            assert replacement is not None
+            try:
+                seen: list[list[str]] = []
+                encode = replacement.encode
+
+                def record(texts, **kwargs):
+                    seen.append(texts)
+                    return encode(texts, **kwargs)
+
+                monkeypatch.setattr(replacement, "encode", record)
+                for text in ("a marker", "", "a late marker"):
+                    with pytest.raises(OperationAdmissionError):
+                        embedding_service.embed(text)
+                with pytest.raises(OperationAdmissionError):
+                    embedding_service.resolve_embedding_dim()
+                assert seen == []
+            except BaseException:
+                replacement.close()
+                raise
+        try:
+            with admit_operation(
+                graph_path=b / "brain.db",
+                model=model,
+                embedding_dim=4,
+                supervisor=replacement,
+                embedding_generation=replacement.generation,
+            ):
+                assert embedding_service.resolve_embedding_dim() == 4
+                assert embedding_service.embed("b marker")[0] == 8.0
+            assert seen == [["b marker"]]
+        finally:
+            replacement.close()
+    finally:
+        first.close()
 
 
 def test_oversize_batch_does_not_poison_healthy_worker(

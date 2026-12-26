@@ -100,9 +100,9 @@ The module split makes that ownership concrete:
 A repository-wide census of private upstream attribute access and private
 imports found the following retained seams. `embedding_compat.py` exports
 `UPSTREAM_COMPATIBILITY_SHIMS`, covering
-`core.config.config.embedding_model`,
+`core.config.get_embedding_model`,
 `core.embedding_service._default_service`, and
-`core.embedding_service._KNOWN_DIMS[model]`. The pre-compress hook also calls
+`core.embedding_service._KNOWN_DIMS`. The pre-compress hook also calls
 `core.session._create_node` and `core.session._set_node_tags` because the pinned
 source has no public write-and-tag API. The matrix below links their provenance,
 regression coverage, and retirement conditions.
@@ -138,20 +138,20 @@ constructor accepts all four injected dependencies. That covers encoding and
 the cache, but does not make ordinary graph operations take an explicit
 service. The provider starts the child, verifies its response and opens the
 profile cache before calling `publish_embedding_binding()`. Failed child or
-cache startup and rejected owners publish nothing. Graph bootstrap then uses
-the binding under the profile lease to verify or migrate durable identity
-before the provider can serve requests. A captured closed service remains closed:
-resetting the default to `None` would let upstream construct its normal
-in-process fallback. Stale admission after rebinding, including with the
-cache disabled by SQLite policy, is a separate isolation gate in
-[#274](https://github.com/magnus919/hermes-cashew/issues/274), not a guarantee
-of this single-owner binding.
+cache startup and rejected owners publish nothing. The adapter installs a
+stable router in each bundled runtime, not a last-started-session singleton.
+Graph bootstrap and ordinary graph operations use the service identified by
+the current graph/cache admission token. The token must match the worker
+generation, model, dimension, and cache identity. Closed or stale tokens
+cannot reach another session's worker even when both use the same model and
+SQLite policy has disabled the cache. Resetting the singleton to `None` on
+shutdown would let upstream construct its normal in-process fallback.
 
 | Retained write | Readers in the bundled engine | Remove only when |
 | --- | --- | --- |
-| `config.embedding_model` | `get_embedding_model()` feeds model calibration (`model_profiles.get_active_profile`, including session link/think thresholds and sleep defaults), and `embedding_service._resolve_default_model()` feeds the vector dimension and migration helpers. | Those consumers use the owning operation's explicit model, with retrieval, write/think and migration tests against the exact pin. |
+| `config.get_embedding_model` | The adapter routes the accessor rather than mutating `config.embedding_model`. The accessor feeds model calibration (`model_profiles.get_active_profile`, including session link/think thresholds and sleep defaults), and `embedding_service._resolve_default_model()` feeds the vector dimension and migration helpers. | Those consumers use the owning operation's explicit model, with retrieval, write/think and migration tests against the exact pin. |
 | `embedding_service._default_service` | The convenience `embed` and `embed_np` wrappers, `embeddings.embed_nodes` and `expected_embedding_dim`, and `permanence._expected_embedding_dim` read it. Retrieval and session writes ultimately go through these helpers. | The engine accepts the profile-owned service or vectors on every route, including cache hits, child failure, and stale descendants after closing. |
-| `embedding_service._KNOWN_DIMS[model]` | `resolve_embedding_dim` reads the map for `embeddings._current_embedding_dim` (vec schema and mismatch checks) and `scripts.migrate_embeddings` (detection and rebuilding). An unknown model falls through to a local model probe without this write. | The engine takes the negotiated dimension explicitly for all those paths and does not probe a model in the Hermes process. |
+| `embedding_service._KNOWN_DIMS` | `resolve_embedding_dim` reads the map for `embeddings._current_embedding_dim` (vec schema and mismatch checks) and `scripts.migrate_embeddings` (detection and rebuilding). The router returns the admitted child's negotiated dimension; without it an unknown model falls through to a local model probe. | The engine takes the negotiated dimension explicitly for all those paths and does not probe a model in the Hermes process. |
 
 The Hermes sleep adapter passes its embedding client, model and dimension
 explicitly. The pinned upstream sleep module still reads the active model

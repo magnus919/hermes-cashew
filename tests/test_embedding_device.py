@@ -8,6 +8,7 @@ import inspect
 import sqlite3
 import textwrap
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +21,7 @@ from plugins.memory.cashew import (
     _bind_upstream_embedding,
     _GenerationBoundEmbeddingService,
 )
+from plugins.memory.cashew.admission import OperationAdmissionError, admit_operation
 from plugins.memory.cashew.embedding import (
     DEFAULT_EMBEDDING_DEVICE,
     normalize_embedding_device,
@@ -79,7 +81,10 @@ def test_embedding_configuration_routes_upstream_without_parent_fallback(
     )
     assert isinstance(supervisor, FakeSupervisor)
     assert supervisor.started is True
-    service = core.embedding_service._default_service
+    service = supervisor._graph_embedding_service
+    assert service is not None
+    with pytest.raises(OperationAdmissionError):
+        core.embedding_service.embed("not admitted")
     assert isinstance(service._service.daemon, ProcessEmbeddingBackend)
     assert isinstance(service._service.local, NoInProcessEmbeddingBackend)
     with pytest.raises(EmbeddingUnavailable) as raised:
@@ -127,7 +132,10 @@ def test_upstream_cache_miss_uses_child_and_cache_hit_does_not(
         cache_path=tmp_path / "embedding-cache.db",
     )
     assert isinstance(supervisor, FakeSupervisor)
-    service = core.embedding_service._default_service
+    service = supervisor._graph_embedding_service
+    assert service is not None
+    with pytest.raises(OperationAdmissionError):
+        core.embedding_service.embed("not admitted")
     first = service.embed_np(["cached text"])
     second = service.embed_np(["cached text"])
     assert np.array_equal(first, second)
@@ -257,7 +265,7 @@ def test_failed_child_handshake_publishes_no_upstream_global_state(
     assert raised.value.reason is EmbeddingFailure.STARTUP
     assert core.config.config.embedding_model == "active/model"
     assert core.embedding_service._default_service is sentinel
-    assert "unknown/model" not in core.embedding_service._KNOWN_DIMS
+    assert "unknown/model" not in list(core.embedding_service._KNOWN_DIMS)
 
 
 def test_unknown_model_dimension_is_published_only_after_child_handshake(
@@ -287,14 +295,21 @@ def test_unknown_model_dimension_is_published_only_after_child_handshake(
             return None
 
     model = "example/child-verified-model"
-    monkeypatch.delitem(core.embedding_service._KNOWN_DIMS, model, raising=False)
     monkeypatch.setattr(cashew_module, "EmbeddingSupervisor", VerifiedSupervisor)
     supervisor = _bind_upstream_embedding(
         model, "cpu", cache_path=tmp_path / "embedding-cache.db"
     )
     assert isinstance(supervisor, VerifiedSupervisor)
     assert supervisor.started is True
-    assert core.embedding_service._KNOWN_DIMS[model] == 7
+    with admit_operation(
+        cache_path=tmp_path / "embedding-cache.db",
+        model=model,
+        embedding_dim=7,
+        supervisor=supervisor,
+    ):
+        assert core.embedding_service.resolve_embedding_dim() == 7
+    with pytest.raises(OperationAdmissionError):
+        core.embedding_service.resolve_embedding_dim(model)
     with sqlite3.connect(tmp_path / "embedding-cache.db") as conn:
         assert conn.execute(
             "SELECT embedding_dim FROM hermes_cashew_cache_meta WHERE model=?",
@@ -340,7 +355,8 @@ def test_same_model_profiles_keep_distinct_cache_and_late_close_cannot_clobber_b
         "thenlper/gte-small", "cpu", cache_path=tmp_path / "one" / "cache.db"
     )
     assert isinstance(old, FakeSupervisor)
-    old_service = core.embedding_service._default_service
+    route = core.embedding_service._default_service
+    old_service = old._graph_embedding_service
     closer = threading.Thread(target=old.close)
     closer.start()
     assert old_close_started.wait(timeout=1)
@@ -348,13 +364,20 @@ def test_same_model_profiles_keep_distinct_cache_and_late_close_cannot_clobber_b
         "thenlper/gte-small", "cpu", cache_path=tmp_path / "two" / "cache.db"
     )
     assert isinstance(newer, FakeSupervisor)
-    new_service = core.embedding_service._default_service
+    new_service = newer._graph_embedding_service
     assert new_service is not old_service
     assert new_service._service.cache.path != old_service._service.cache.path
     release_old_close.set()
     closer.join(timeout=1)
     assert not closer.is_alive()
-    assert core.embedding_service._default_service is new_service
+    assert core.embedding_service._default_service is route
+    with admit_operation(
+        cache_path=tmp_path / "two" / "cache.db",
+        model="thenlper/gte-small",
+        embedding_dim=384,
+        supervisor=newer,
+    ):
+        assert route.dim == 384
 
 
 def test_same_model_profiles_do_not_cross_hit_the_upstream_embedding_cache(
@@ -366,11 +389,14 @@ def test_same_model_profiles_do_not_cross_hit_the_upstream_embedding_cache(
         embedding_service as _vendor_embedding_service,  # noqa: F401
     )
 
+    both_workers_encoding = threading.Barrier(2, timeout=2.0)
+
     class FakeSupervisor:
         instances: list["FakeSupervisor"] = []
 
         def __init__(self, *, dimension: int, **_kwargs: object) -> None:
             self.dimension = dimension
+            self.value = len(self.instances) + 1
             self.calls: list[list[str]] = []
             self.instances.append(self)
 
@@ -384,9 +410,9 @@ def test_same_model_profiles_do_not_cross_hit_the_upstream_embedding_cache(
 
         def encode(self, texts: list[str], **_kwargs: object) -> np.ndarray:
             self.calls.append(texts)
-            return np.full(
-                (len(texts), self.dimension), len(self.instances), np.float32
-            )
+            if texts == ["same text"]:
+                both_workers_encoding.wait()
+            return np.full((len(texts), self.dimension), self.value, np.float32)
 
         def _when_closed(self, callback) -> None:
             callback()
@@ -403,16 +429,25 @@ def test_same_model_profiles_do_not_cross_hit_the_upstream_embedding_cache(
     second.save_config({"embedding_model": "thenlper/gte-small"}, str(home_b))
     try:
         first.initialize("a", hermes_home=str(home_a))
-        service_a = core.embedding_service._default_service
-        service_a.embed_np(["same text"])
-        assert FakeSupervisor.instances[0].calls == [["same text"]]
-        first.shutdown()
-
+        route = core.embedding_service.get_default_service()
         second.initialize("b", hermes_home=str(home_b))
-        service_b = core.embedding_service._default_service
+        service_a = FakeSupervisor.instances[0]._graph_embedding_service
+        service_b = FakeSupervisor.instances[1]._graph_embedding_service
         assert service_b._service.cache.path != service_a._service.cache.path
-        service_b.embed_np(["same text"])
-        assert FakeSupervisor.instances[1].calls == [["same text"]]
+
+        def embed(provider: CashewMemoryProvider) -> float:
+            with provider._operation_admission():
+                return float(route.embed_np(["same text"])[0, 0])
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            assert list(executor.map(embed, (first, second))) == [1.0, 2.0]
+        assert [worker.calls for worker in FakeSupervisor.instances] == [
+            [["same text"]],
+            [["same text"]],
+        ]
+        first.shutdown()
+        with second._operation_admission():
+            assert route.embed_np(["still available"]).shape == (1, 384)
     finally:
         first.shutdown()
         second.shutdown()
@@ -433,9 +468,9 @@ def test_pinned_upstream_shims_are_bounded_and_have_retirement_provenance(
     monkeypatch.setattr(core.config.config, "embedding_model", "thenlper/gte-large")
 
     assert _UPSTREAM_COMPATIBILITY_SHIMS == (
-        "core.config.config.embedding_model",
+        "core.config.get_embedding_model",
         "core.embedding_service._default_service",
-        "core.embedding_service._KNOWN_DIMS[model]",
+        "core.embedding_service._KNOWN_DIMS",
     )
     from plugins.memory.cashew.embedding_compat import publish_embedding_binding
 
@@ -523,7 +558,7 @@ def test_pinned_upstream_shims_are_bounded_and_have_retirement_provenance(
         not call.args and not call.keywords for call in model_calls
     )
 
-    attributes = {"embedding_model", "_KNOWN_DIMS", "_default_service"}
+    attributes = {"get_embedding_model", "_KNOWN_DIMS", "_default_service"}
 
     def assigned_target(target: ast.expr) -> str | None:
         if isinstance(target, ast.Subscript):
@@ -543,7 +578,5 @@ def test_pinned_upstream_shims_are_bounded_and_have_retirement_provenance(
         if (attribute := assigned_target(node)) is not None
     ]
     assert sorted(shim_writes) == [
-        ("embedding_compat.py", "_KNOWN_DIMS[item]"),
-        ("embedding_compat.py", "_default_service"),
-        ("embedding_compat.py", "embedding_model"),
+        ("embedding_compat.py", attribute) for attribute in sorted(attributes)
     ]

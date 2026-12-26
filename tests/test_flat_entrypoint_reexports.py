@@ -9,6 +9,8 @@ import inspect
 import pathlib
 import shutil
 
+import pytest
+
 
 def _load(root: pathlib.Path, alias: str):
     spec = importlib.util.spec_from_file_location(alias, root / "__init__.py")
@@ -51,3 +53,27 @@ def test_flat_loader_shares_only_the_same_physical_install(tmp_path):
         assert pathlib.Path(
             inspect.getfile(module.CashewMemoryProvider)
         ).is_relative_to(install)
+
+    symlink = tmp_path / "install-alias"
+    symlink.symlink_to(installs[0], target_is_directory=True)
+    assert (
+        _load(symlink, "_flat_symlink").CashewMemoryProvider is a.CashewMemoryProvider
+    )
+
+
+def test_flat_loader_reuses_samefile_with_case_only_alias(tmp_path):
+    source = pathlib.Path(__file__).resolve().parents[1]
+    install = tmp_path / "Cashew"
+    alias = tmp_path / "cashew"
+    shutil.copytree(
+        source / "plugins",
+        install / "plugins",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    shutil.copy2(source / "__init__.py", install / "__init__.py")
+    if not alias.exists():
+        pytest.skip("filesystem is case-sensitive")
+    assert alias.samefile(install)
+    upper = _load(install, "_flat_upper")
+    lower = _load(alias, "_flat_lower")
+    assert upper.CashewMemoryProvider is lower.CashewMemoryProvider

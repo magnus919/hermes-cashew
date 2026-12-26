@@ -12,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -20,28 +21,53 @@ from types import SimpleNamespace
 
 MODELS = {"a": ("thenlper/gte-large", 1024), "b": ("all-MiniLM-L6-v2", 384)}
 MARKERS = ("mahogany lantern", "indigo astrolabe", "tangerine sundial")
+RECOVERY_MARKER = "cobalt telescope"
 
 
-def _verify_graphs(root: Path, profiles: tuple[str, ...]) -> None:
+def _verify_graphs(root: Path, markers: dict[str, str]) -> None:
+    import sqlite_vec
+
     for profile, (model, dim) in MODELS.items():
         db = root / profile / "cashew" / "brain.db"
         with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as conn:
+            conn.enable_load_extension(True)
+            sqlite_vec.load(conn)
+            conn.enable_load_extension(False)
             rows = conn.execute(
                 "SELECT DISTINCT model, length(vector) / 4 FROM embeddings"
             ).fetchall()
             assert rows == [(model, dim)], (profile, rows)
-            texts = " ".join(
-                row[0] for row in conn.execute("SELECT content FROM thought_nodes")
-            ).lower()
-            for marker, owner in zip(MARKERS, profiles):
-                assert (marker in texts) == (owner == profile), (profile, texts)
+            for marker, owner in markers.items():
+                matches = conn.execute(
+                    """
+                    SELECT n.id, e.model, e.vector, v.embedding
+                    FROM thought_nodes AS n
+                    LEFT JOIN embeddings AS e ON e.node_id = n.id
+                    LEFT JOIN vec_embeddings AS v ON v.node_id = n.id
+                    WHERE instr(lower(n.content), ?) > 0
+                    """,
+                    (marker,),
+                ).fetchall()
+                assert bool(matches) == (owner == profile), (profile, marker, owner)
+                for node_id, stored_model, ordinary, vector in matches:
+                    assert (
+                        stored_model == model
+                        and ordinary is not None
+                        and len(ordinary) == dim * 4
+                        and vector == ordinary
+                    ), (
+                        profile,
+                        marker,
+                        node_id,
+                        "missing or mismatched marker vectors",
+                    )
 
 
-def _await_provider_write(provider) -> None:
+def _await_provider_write(provider, completed: int) -> None:
     deadline = time.monotonic() + 10.0
     while True:
         work = provider.health_status()["work"]
-        if work["completed"] == 1:
+        if work["completed"] == completed:
             return
         if (
             work["failed"]
@@ -53,6 +79,38 @@ def _await_provider_write(provider) -> None:
         ):
             raise AssertionError(f"provider did not complete the accepted turn: {work}")
         time.sleep(0.01)
+
+
+def _restart_worker(victim, survivor, recall: Callable[[int, str], str]):
+    worker = victim._embedding_supervisor
+    dead_process = worker._process
+    b_process = survivor._embedding_supervisor._process
+    dead_process.kill()
+    dead_process.wait(timeout=5.0)
+    recall(1, f"{MARKERS[1]} during crash")
+    assert victim.health_status()["reason_code"] == "vector_unavailable"
+    assert MARKERS[2] in recall(2, MARKERS[2])
+    assert survivor._embedding_supervisor._process is b_process
+    deadline = time.monotonic() + 5.0
+    while worker._process is None or worker._process is dead_process:
+        assert time.monotonic() < deadline, victim.health_status()
+        recall(1, f"{MARKERS[1]} after crash")
+        if worker._process is None:
+            time.sleep(0.05)
+    restarted_process = worker._process
+    assert restarted_process.poll() is None
+    return worker, restarted_process
+
+
+def _check_shutdown(shutdown, target, peers) -> None:
+    stopped = target._embedding_supervisor._process
+    workers = [peer._embedding_supervisor for peer in peers]
+    processes = [worker._process for worker in workers]
+    assert stopped.poll() is None
+    shutdown()
+    assert stopped.poll() is not None
+    for worker, process in zip(workers, processes, strict=True):
+        assert worker._process is process and process.poll() is None
 
 
 def _probe(root: Path, host: Path) -> None:
@@ -87,6 +145,7 @@ def _probe(root: Path, host: Path) -> None:
 
     sessions = ("a1", "a2", "b1")
     profiles = ("a", "a", "b")
+    markers = dict(zip(MARKERS, profiles, strict=True))
     handles = [load(profile) for profile in profiles]
     managers = [manager for _, _, manager in handles]
 
@@ -128,21 +187,23 @@ def _probe(root: Path, host: Path) -> None:
 
         start = Barrier(3, timeout=5.0)
 
-        def persist(index: int) -> None:
+        def persist(index: int, marker: str, completed: int) -> None:
             manager = managers[index]
-            marker = MARKERS[index]
             with scope(profiles[index]):
-                start.wait()
                 manager.sync_all(
                     f"I prefer using the {marker} for stargazing.",
                     f"I will remember your preference for the {marker}.",
                     session_id=sessions[index],
                 )
                 assert manager.flush_pending(timeout=10.0)
-                _await_provider_write(handles[index][1])
+                _await_provider_write(handles[index][1], completed)
+
+        def persist_initial(index: int) -> None:
+            start.wait()
+            persist(index, MARKERS[index], 1)
 
         with ThreadPoolExecutor(max_workers=3) as pool:
-            list(pool.map(persist, range(3)))
+            list(pool.map(persist_initial, range(3)))
 
         def recall(index: int, marker: str) -> str:
             with scope(profiles[index]):
@@ -165,30 +226,23 @@ def _probe(root: Path, host: Path) -> None:
         with ThreadPoolExecutor(max_workers=3) as pool:
             list(pool.map(verify_recall, range(3)))
 
-        _verify_graphs(root, profiles)
+        _verify_graphs(root, markers)
 
         with scope("a"):
-            managers[0].shutdown_all()
+            _check_shutdown(
+                managers[0].shutdown_all,
+                handles[0][1],
+                (handles[1][1], handles[2][1]),
+            )
         assert MARKERS[0] in recall(1, MARKERS[0])
         assert MARKERS[2] in recall(2, MARKERS[2])
 
-        b_process = handles[2][1]._embedding_supervisor._process
-        victim = handles[1][1]
-        worker = victim._embedding_supervisor
-        dead_process = worker._process
-        dead_process.kill()
-        dead_process.wait(timeout=5.0)
-        recall(1, f"{MARKERS[1]} during crash")
-        assert victim.health_status()["reason_code"] == "vector_unavailable"
-        assert MARKERS[2] in recall(2, MARKERS[2])
-        assert handles[2][1]._embedding_supervisor._process is b_process
-        deadline = time.monotonic() + 5.0
-        while worker._process is None or worker._process is dead_process:
-            assert time.monotonic() < deadline, victim.health_status()
-            recall(1, f"{MARKERS[1]} after crash")
-            if worker._process is None:
-                time.sleep(0.05)
-        assert worker._process.poll() is None
+        worker, restarted_process = _restart_worker(
+            handles[1][1], handles[2][1], recall
+        )
+        persist(1, RECOVERY_MARKER, 2)
+        assert worker._process is restarted_process and restarted_process.poll() is None
+        _verify_graphs(root, {**markers, RECOVERY_MARKER: "a"})
 
         # A new provider for the stopped session can join while its peers run.
         replacement = load("a")
@@ -204,7 +258,7 @@ def _probe(root: Path, host: Path) -> None:
             with scope("a"):
                 replacement[2].shutdown_all()
         print(
-            "PASS concurrent persistence, recall, independent shutdown, worker recovery and rejoin"
+            "PASS concurrent persistence, recall, independent shutdown, durable post-restart write and rejoin"
         )
     finally:
         for profile, manager in zip(profiles, managers):
@@ -235,14 +289,15 @@ def main() -> None:
 
     verify_hermes_110(host)
     source = args.plugin_source.resolve()
-    candidate = subprocess.check_output(
-        ["git", "-C", str(source), "rev-parse", f"{args.candidate}^{{commit}}"],
-        text=True,
-        timeout=30,
-    ).strip()
     with tempfile.TemporaryDirectory(prefix="cashew-concurrent-") as directory:
         root = Path(directory).resolve()
         env = isolated_env(root, root / "a", host)
+        candidate = subprocess.check_output(
+            ["git", "-C", str(source), "rev-parse", f"{args.candidate}^{{commit}}"],
+            env=env,
+            text=True,
+            timeout=30,
+        ).strip()
         fixture_python(root, sys.executable, write_embedding_fixture(root), host)
         archive = root / "candidate.tar"
         subprocess.run(

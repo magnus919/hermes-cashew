@@ -2,17 +2,14 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib
-import os
 import sys
 from pathlib import Path
 from types import ModuleType
 
 _ROOT = Path(__file__).resolve().parent
-_INSTALL_NAMESPACE = (
-    "_hermes_cashew_impl_" + hashlib.sha256(os.fsencode(_ROOT)).hexdigest()
-)
+_ROOT_STAT = _ROOT.stat()
+_INSTALL_NAMESPACE = f"_hermes_cashew_impl_{_ROOT_STAT.st_dev:x}_{_ROOT_STAT.st_ino:x}"
 # Different Hermes loader aliases for the same source share one normal package
 # tree. Separate source trees cannot reuse its implementation or children.
 _namespace = ModuleType(_INSTALL_NAMESPACE)

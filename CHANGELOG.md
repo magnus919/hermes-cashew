@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.11.0 (Unreleased) — Hermes v1.1.0 compatibility and safer memory maintenance
+
+### Added
+
+- Native wheel discovery on Hermes v1.1.0, alongside existing flat plugin discovery.
+- Optional, profile-scoped current-fact recall based on exact owner-reviewed records.
+
+### Changed
+
+- Bundles Cashew privately with verifiable source provenance and no direct URL
+  runtime dependency.
+- Delegates maintenance to the pinned engine with profile-scoped workers, bounded
+  shutdown, owned cron jobs, and opt-in integrity repair. Consolidation retains
+  distinct facts and decay audit entries during ordinary maintenance, and closes
+  commitments only with explicit affirmative evidence for the exact ID.
+- Dedicated cron automation can use no-touch recall. Automation that reuses a
+  primary interactive origin does not get a no-touch guarantee.
+
+### Upgrade notes
+
+- Managed GitHub v0.10.3 upgrades may require a manual transition for an unmarked
+  legacy sleep job. Stop the target profile and all writers to the same scheduler
+  store, check isolation, and verify the saved job, source archive, pin, and memory
+  before proceeding. See [the cron migration guide](docs/cron-upgrade.md#migrate-an-unmarked-sleep-job).
+  This is separate from an upgrade of the PyPI v0.10.2 wheel.
+
 ## v0.10.2 (2026-05-27) — Contract, Sleep, Embedding, Docs & Test Fixes
 
 ### Fixed

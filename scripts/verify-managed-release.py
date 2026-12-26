@@ -214,6 +214,7 @@ def require_unpublished(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--publish", choices=("pypi", "github"))
+    parser.add_argument("--defer-approvals", action="store_true")
     args = parser.parse_args()
     try:
         checkout = subprocess.check_output(
@@ -225,6 +226,13 @@ def main() -> None:
         repo = os.environ["GITHUB_REPOSITORY"]
         run = int(os.environ["GITHUB_RUN_ID"])
         attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+        _require(
+            not args.defer_approvals
+            or (
+                args.publish is not None and os.environ["GITHUB_REF_NAME"] == "v0.11.0"
+            ),
+            "only joint v0.11.0 publication may defer final approval validation",
+        )
         expected_verdict = None
         if args.publish:
             _require(
@@ -241,9 +249,36 @@ def main() -> None:
             require_unpublished(
                 args.publish, repo, os.environ["GITHUB_REF_NAME"], _public_status
             )
+        evidence: dict[str, str] = {}
+
+        def collect(
+            repo: str,
+            candidate: str,
+            run_id: int,
+            attempt: int,
+            started: datetime,
+            cutoff: datetime,
+        ) -> None:
+            from managed_admission import load_artifact
+
+            evidence["payload"] = load_artifact(
+                repo, candidate, run_id, attempt, started, cutoff
+            ).decode()
+            evidence["cutoff"] = cutoff.isoformat()
+
         verdict = verify(
-            _api, repo, checkout, run, attempt, expected_verdict=expected_verdict
+            _api,
+            repo,
+            checkout,
+            run,
+            attempt,
+            expected_verdict=expected_verdict,
+            check_admission=collect if args.defer_approvals else None,
         )
+        if args.defer_approvals:
+            evidence["verdict"] = verdict
+            print(json.dumps(evidence))
+            return
         print(f"{checkout}: release attempt {attempt}, managed verdict {verdict}")
         if not args.publish:
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as outputs:

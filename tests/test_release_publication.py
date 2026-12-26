@@ -5,18 +5,24 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
+import shutil
 import sys
+from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request
 
 import pytest
+import yaml
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/verify-release-publication.py"
 SPEC = importlib.util.spec_from_file_location("verify_release_publication", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 publication = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(publication)
+require_promoted_files = publication.require_promoted_files
+verify_managed = publication.verify_managed
 TAG = "v0.11.0"
 SHA = "a" * 40
 WHEEL = "hermes_cashew-0.11.0-py3-none-any.whl"
@@ -54,8 +60,15 @@ def public(tmp_path, monkeypatch):
         (tmp_path / filename).write_bytes(data)
     expected = publication.expected_files(tmp_path, "0.11.0")
     metadata = {
-        f"{API}/git/ref/tags/{TAG}": {"object": {"type": "tag", "sha": "b" * 40}},
-        f"{API}/git/tags/{'b' * 40}": {"object": {"type": "commit", "sha": SHA}},
+        f"{API}/git/ref/tags/{TAG}": {
+            "ref": f"refs/tags/{TAG}",
+            "object": {"type": "tag", "sha": "b" * 40},
+        },
+        f"{API}/git/tags/{'b' * 40}": {
+            "sha": "b" * 40,
+            "tag": TAG,
+            "object": {"type": "commit", "sha": SHA},
+        },
     }
     pypi = {
         "info": {"name": "hermes-cashew", "version": "0.11.0"},
@@ -283,6 +296,7 @@ def test_download_transport_distinguishes_unavailability(monkeypatch, status, er
 
 @pytest.fixture
 def draft_service(public, tmp_path, monkeypatch):
+    monkeypatch.setattr(publication, "require_promoted_files", lambda *args: None)
     expected, _, github, _, _, _ = public
     calls = []
     state = {
@@ -310,7 +324,7 @@ def draft_service(public, tmp_path, monkeypatch):
         if state.get("moved"):
             raise ValueError("public tag does not resolve to the release SHA")
 
-    def managed(stage):
+    def managed(stage, *, defer=False):
         calls.append(("managed", stage))
         if state.get("approval"):
             raise ValueError(state["approval"])
@@ -444,7 +458,9 @@ def test_upgrade_warning_is_required_at_each_github_boundary(
         state["draft"]["body"] = body
     elif phase == "reread":
         monkeypatch.setattr(
-            publication, "verify_managed", lambda _: state["draft"].update(body=body)
+            publication,
+            "verify_managed",
+            lambda _, **kwargs: state["draft"].update(body=body),
         )
     else:
         state["patch_response"] = {"body": body}
@@ -515,10 +531,25 @@ def test_generated_suffix_must_match_original_receipt(
         for filename in expected:
             (dist / filename).write_bytes((tmp_path / filename).read_bytes())
         public[2].update(id=42)
+        monkeypatch.syspath_prepend(str(SCRIPT.parent))
+        event = tmp_path / "event.json"
+        event.write_text(
+            json.dumps(
+                {
+                    "ref": f"refs/tags/{TAG}",
+                    "after": "b" * 40,
+                    "created": True,
+                    "deleted": False,
+                    "forced": False,
+                }
+            )
+        )
         for key, value in {
             "GITHUB_REF_NAME": TAG,
             "GITHUB_SHA": SHA,
             "GITHUB_REPOSITORY": publication.REPO,
+            "GITHUB_EVENT_NAME": "push",
+            "GITHUB_EVENT_PATH": str(event),
         }.items():
             monkeypatch.setenv(key, value)
         monkeypatch.setattr(
@@ -605,7 +636,7 @@ def test_final_tag_check_fails_after_managed_verification(
         publication.stage_draft(TAG, SHA, expected, tmp_path)
     calls.clear()
 
-    def change_tag(_stage):
+    def change_tag(_stage, *, defer):
         state["moved" if moved else "deleted"] = True
 
     monkeypatch.setattr(publication, "verify_managed", change_tag)
@@ -656,7 +687,7 @@ def test_reread_rejects_changes_during_live_admission(
     expected, state, calls = draft_service
     publication.stage_draft(TAG, SHA, expected, tmp_path)
 
-    def concurrent_edit(_stage):
+    def concurrent_edit(_stage, *, defer):
         draft = state["draft"]
         if change == "asset-id":
             draft["assets"][0]["id"] = 555
@@ -686,7 +717,7 @@ def test_reread_ignores_download_count_and_existing_tag_target_echo(
     expected, state, calls = draft_service
     publication.stage_draft(TAG, SHA, expected, tmp_path)
 
-    def update_echo_and_counters(_stage):
+    def update_echo_and_counters(_stage, *, defer):
         state["draft"]["target_commitish"] = SHA
         state["draft"]["assets"][0]["download_count"] = 9
         state["draft"]["assets"].reverse()
@@ -825,3 +856,739 @@ def test_release_cli_holds_partial_upload_without_emitting_draft_id(
     assert len(state["draft"]["assets"]) == 1
     assert not (tmp_path / "output").exists()
     assert not any(call[0] == "PATCH" for call in calls)
+
+
+@pytest.fixture
+def promotion_service(tmp_path, monkeypatch, draft_service):
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    import managed_admission as managed
+    import release_promotion as promotion
+
+    files, _, calls = draft_service
+    source = tmp_path / "downloaded-source"
+    source.mkdir()
+    for name in files:
+        shutil.move(tmp_path / name, source / name)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(promotion, "require_checkout", lambda sha: sha == SHA)
+    monkeypatch.setattr(publication, "require_promoted_files", require_promoted_files)
+    monkeypatch.setattr(publication, "verify_managed", verify_managed)
+    actions = f"{API}/actions"
+    repo = {"id": promotion.REPOSITORY_ID, "full_name": publication.REPO}
+    tag_object = "b" * 40
+    owner = {"__typename": "User", "databaseId": promotion.OWNER_ID}
+    record = {
+        "candidate": SHA,
+        "run_id": 111,
+        "attempt": 3,
+        "artifact_id": 444,
+        "files": {
+            name: {"size": value.size, "sha256": value.sha256}
+            for name, value in files.items()
+        },
+    }
+    approval_url = f"https://github.com/{publication.REPO}/issues/272#issuecomment-1"
+    comments = [
+        {
+            "id": "IC_demo",
+            "url": approval_url,
+            "body": promotion.APPROVAL + json.dumps(record),
+            "author": owner,
+            "createdAt": "2026-12-26T00:10:00Z",
+            "updatedAt": "2026-12-26T00:10:00Z",
+            "lastEditedAt": None,
+            "isMinimized": False,
+        }
+    ]
+    managed_approval = {
+        **comments[0],
+        "id": "IC_managed",
+        "url": f"https://github.com/{publication.REPO}/issues/272#issuecomment-2",
+        "createdAt": "2026-12-26T00:00:00Z",
+        "updatedAt": "2026-12-26T00:00:00Z",
+        "body": managed.APPROVAL
+        + json.dumps(
+            {
+                "operation": "fresh-candidate",
+                "sha": SHA,
+                "hermes_sha": managed.HERMES_SHA,
+                "fingerprint": "f" * 64,
+                "expires": "2026-12-26T01:00:00Z",
+            }
+        ),
+    }
+    comments.append(managed_approval)
+
+    class Clock(datetime):
+        current = managed.timestamp("2026-12-26T00:30:00Z")
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current
+
+    cutoff = managed.timestamp("2026-12-26T00:01:00Z")
+    admission = json.dumps(
+        {
+            "schema_version": 1,
+            "candidate": SHA,
+            "hermes_revision": managed.HERMES_SHA,
+            "operations": [
+                managed.qualify(
+                    name,
+                    rev or SHA,
+                    "CAUTION" if name == "fresh-candidate" else "PASS",
+                    "f" * 64,
+                    comments,
+                    Clock.current,
+                    approved_before=cutoff,
+                )
+                for name, rev in managed.OPERATIONS.items()
+            ],
+        }
+    ).encode()
+
+    def prepared_managed(args, **kwargs):
+        assert args[3].endswith("/verify-managed-release.py")
+        flag, stage, defer = args[4:]
+        assert flag == "--publish" and stage in {"pypi", "github"}
+        assert defer == "--defer-approvals"
+        assert kwargs["check"] is True and kwargs["timeout"] == 120
+        calls.append(("managed", stage))
+        return publication.subprocess.CompletedProcess(
+            args,
+            0,
+            stdout=json.dumps(
+                {
+                    "payload": admission.decode(),
+                    "cutoff": cutoff.isoformat(),
+                    "verdict": "8:2:9",
+                }
+            ).encode(),
+        )
+
+    monkeypatch.setattr(publication, "datetime", Clock)
+    monkeypatch.setenv("EXPECTED_MANAGED_VERDICT", "8:2:9")
+    monkeypatch.setattr(publication.subprocess, "run", prepared_managed)
+    now = {
+        "workflow_id": promotion.WORKFLOW_ID,
+        "path": promotion.WORKFLOW,
+        "head_sha": SHA,
+        "repository": repo,
+        "head_repository": repo,
+        "run_attempt": 2,
+        "event": "push",
+        "head_branch": TAG,
+        "id": 123,
+        "created_at": "2026-12-26T00:20:00Z",
+        "run_started_at": "2026-12-26T00:25:00Z",
+    }
+    prior = {
+        **now,
+        "head_branch": "main",
+        "event": "workflow_dispatch",
+        "id": 111,
+        "run_attempt": 3,
+        "status": "completed",
+        "conclusion": "success",
+        "created_at": "2026-12-26T00:00:00Z",
+        "run_started_at": "2026-12-26T00:02:00Z",
+        "updated_at": "2026-12-26T00:08:00Z",
+    }
+    jobs = [
+        {
+            "name": name,
+            "status": "completed",
+            "run_id": 111,
+            "conclusion": "success" if name in promotion.SUCCESS_JOBS else "skipped",
+            "started_at": "2026-12-26T00:03:00Z",
+            "completed_at": "2026-12-26T00:07:00Z",
+            "steps": [
+                {
+                    "name": "Build wheel and sdist",
+                    "status": "completed",
+                    "conclusion": "success",
+                }
+            ],
+        }
+        for name in sorted(promotion.SUCCESS_JOBS | promotion.SKIPPED_JOBS)
+    ]
+    artifacts = {
+        artifact_id: {
+            "id": artifact_id,
+            "name": f"dist-{run['run_attempt']}",
+            "expired": False,
+            "created_at": created,
+            "workflow_run": {
+                "id": run["id"],
+                "head_branch": run["head_branch"],
+                "head_sha": SHA,
+                "repository_id": repo["id"],
+                "head_repository_id": repo["id"],
+            },
+        }
+        for artifact_id, run, created in (
+            (444, prior, "2026-12-26T00:06:00Z"),
+            (555, now, "2026-12-26T00:26:00Z"),
+        )
+    }
+    endpoints = {
+        f"{actions}/runs/8": {
+            "id": 8,
+            "run_attempt": 2,
+            "head_sha": SHA,
+            "head_branch": "main",
+            "event": "workflow_dispatch",
+            "repository": repo,
+            "head_repository": repo,
+            "status": "completed",
+            "conclusion": "success",
+        },
+        f"{actions}/runs/123": now,
+        f"{actions}/runs/123/attempts/2": dict(now),
+        f"{actions}/runs/111": prior,
+        f"{actions}/runs/111/attempts/3": dict(prior),
+        f"{actions}/runs/111/attempts/3/jobs?per_page=100": {
+            "total_count": len(jobs),
+            "jobs": jobs,
+        },
+        f"{actions}/runs/111/artifacts?name=dist-3&per_page=100": {
+            "total_count": 1,
+            "artifacts": [dict(artifacts[444])],
+        },
+        f"{actions}/runs/123/artifacts?name=dist-2&per_page=100": {
+            "total_count": 1,
+            "artifacts": [dict(artifacts[555])],
+        },
+        f"{actions}/artifacts/444": artifacts[444],
+        f"{actions}/artifacts/555": artifacts[555],
+        f"{API}/git/ref/heads/main": {"object": {"type": "commit", "sha": SHA}},
+        f"{API}/git/ref/tags/{TAG}": {
+            "ref": f"refs/tags/{TAG}",
+            "object": {"type": "tag", "sha": tag_object},
+        },
+        f"{API}/git/tags/{tag_object}": {
+            "sha": tag_object,
+            "tag": TAG,
+            "object": {"type": "commit", "sha": SHA},
+        },
+    }
+    original = publication.github_json
+
+    def api(url, **kwargs):
+        return endpoints[url] if url in endpoints else original(url, **kwargs)
+
+    monkeypatch.setattr(publication, "github_json", api)
+    monkeypatch.setattr(promotion, "approval_comments", lambda: comments)
+    monkeypatch.setattr(managed, "approval_comments", lambda: comments)
+    event_path = tmp_path / "event.json"
+
+    def set_event(manual=False, enabled=True):
+        branch = "main" if manual else TAG
+        ref_type, event = ("branch", "workflow_dispatch") if manual else ("tag", "push")
+        ref = f"refs/{'heads' if manual else 'tags'}/{branch}"
+        now.update(head_branch=branch, event=event)
+        for name, value in {
+            "GITHUB_REF_NAME": branch,
+            "GITHUB_REF": ref,
+            "GITHUB_REF_TYPE": ref_type,
+            "GITHUB_SHA": SHA,
+            "GITHUB_REPOSITORY": publication.REPO,
+            "GITHUB_EVENT_NAME": event,
+            "GITHUB_EVENT_PATH": str(event_path),
+            "DIST_ID": "555",
+        }.items():
+            monkeypatch.setenv(name, value)
+        event_path.write_text(
+            json.dumps(
+                {"inputs": {"verify_promotion": enabled}}
+                if manual
+                else {
+                    "ref": ref,
+                    "created": True,
+                    "deleted": False,
+                    "forced": False,
+                    "after": tag_object,
+                }
+            )
+        )
+
+    def cli(*args):
+        monkeypatch.setattr(sys, "argv", [str(SCRIPT), *args])
+        publication.main()
+
+    output = tmp_path / "output"
+
+    def resolve():
+        cli("--resolve-promotion")
+        receipt = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        assert receipt.keys() == {"run-id", "artifact-id", "promotion"}
+        assert (receipt["run-id"], receipt["artifact-id"]) == ("111", "444")
+        monkeypatch.setenv("EXPECTED_PROMOTION", receipt["promotion"])
+        output.unlink()
+
+    def promote():
+        resolve()
+        shutil.copytree(source, tmp_path / "dist")
+        cli("--verify-promoted-dist", "--dist", str(tmp_path / "dist"))
+        assert (
+            output.read_text().strip()
+            == f"promotion={os.environ['EXPECTED_PROMOTION']}"
+        )
+        output.unlink()
+
+    set_event()
+    return (
+        cli,
+        file_api(tmp_path, source),
+        endpoints,
+        comments,
+        calls,
+        set_event,
+        promote,
+    )
+
+
+def file_api(tmp_path, source):
+    def dist():
+        return ("--dist", str(tmp_path / "dist"))
+
+    def emulate_tag_upload():
+        for name in (WHEEL, SDIST):
+            data = (tmp_path / "dist" / name).read_bytes()
+            assert data == (source / name).read_bytes()
+            (tmp_path / name).write_bytes(data)
+
+    return dist, emulate_tag_upload
+
+
+def test_exact_promotion_handoff_at_both_writer_entry_points(promotion_service):
+    cli, (dist, upload), _, _, calls, _, promote = promotion_service
+    promote()
+    upload()
+    cli("--prepare-pypi", *dist())
+    cli("--stage-draft", *dist())
+    cli("--publish-draft", "42", *dist())
+    assert [
+        action for action, *_ in calls if action in {"POST", "upload", "PATCH"}
+    ] == ["POST", "upload", "upload", "PATCH"]
+
+
+def test_manual_consumer_matches_bytes_but_cannot_publish(promotion_service):
+    cli, (dist, _), _, _, calls, event, promote = promotion_service
+    event(manual=True)
+    promote()
+    for flag in (("--prepare-pypi",), ("--stage-draft",), ("--publish-draft", "42")):
+        with pytest.raises(SystemExit, match="stable release tag|requires a tag push"):
+            cli(*flag, *dist())
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "foreign owner",
+        "minimized",
+        "edited",
+        "duplicate",
+        "late",
+        "revoked",
+        "rehearsal rerun",
+        "consumer source",
+        "failed verification",
+        "expired artifact",
+        "wrong ID",
+        "wrong repo",
+        "bad window",
+        "moved tag",
+        "advanced main",
+    ],
+)
+def test_promotion_refuses_inexact_qualification(promotion_service, problem):
+    cli, _, api, comments, calls, _, _ = promotion_service
+    actions = f"{API}/actions"
+    jobs = api[f"{actions}/runs/111/attempts/3/jobs?per_page=100"]["jobs"]
+    artifact = api[f"{actions}/artifacts/444"]
+    if problem == "foreign owner":
+        comments[0]["author"] = {"__typename": "User", "databaseId": 1}
+    elif problem == "minimized":
+        comments[0]["isMinimized"] = True
+    elif problem == "edited":
+        comments[0]["lastEditedAt"] = comments[0]["createdAt"]
+    elif problem == "duplicate":
+        comments.append({**comments[0], "id": "other"})
+    elif problem == "late":
+        comments[0]["createdAt"] = comments[0]["updatedAt"] = "2026-12-26T00:21:00Z"
+    elif problem == "revoked":
+        comments.append(
+            {
+                **comments[0],
+                "id": "revocation",
+                "body": "CASHEW RELEASE QUALIFICATION REVOCATION v1\n"
+                + json.dumps({"approval_url": comments[0]["url"]}),
+            }
+        )
+    elif problem == "rehearsal rerun":
+        api[f"{actions}/runs/111"]["run_attempt"] = 4
+    elif problem == "consumer source":
+        next(job for job in jobs if job["name"] == "Build distribution")["steps"][0][
+            "conclusion"
+        ] = "skipped"
+    elif problem == "failed verification":
+        next(job for job in jobs if job["name"] == "Verify built wheel and sdist")[
+            "conclusion"
+        ] = "failure"
+    elif problem == "expired artifact":
+        artifact["expired"] = True
+    elif problem == "wrong ID":
+        artifact["id"] = 445
+    elif problem == "wrong repo":
+        artifact["workflow_run"]["head_repository_id"] = 1
+    elif problem == "bad window":
+        artifact["created_at"] = "2026-12-26T00:09:00Z"
+    elif problem == "moved tag":
+        api[f"{API}/git/ref/tags/{TAG}"]["object"] = {"type": "commit", "sha": SHA}
+    elif problem == "advanced main":
+        api[f"{API}/git/ref/heads/main"]["object"]["sha"] = "c" * 40
+    with pytest.raises(SystemExit, match="HOLD:"):
+        cli("--resolve-promotion")
+    assert not calls
+
+
+@pytest.mark.parametrize("name", [WHEEL, SDIST])
+def test_each_file_hash_is_checked_at_upload_and_writer_boundaries(
+    promotion_service, tmp_path, name, public
+):
+    cli, (dist, _), _, _, calls, _, promote = promotion_service
+    promote()
+    path = tmp_path / "dist" / name
+    data = path.read_bytes()
+    changed = bytes([data[0] ^ 1]) + data[1:]
+    path.write_bytes(changed)
+    _, pypi, _, _, blobs, _ = public
+    file = next(row for row in pypi["urls"] if row["filename"] == name)
+    file["digests"]["sha256"] = publication.digest([changed]).sha256
+    blobs[file["url"]] = changed
+    with pytest.raises(SystemExit, match="downloaded distribution differs"):
+        cli("--verify-promoted-dist", *dist())
+    for phase in ("--prepare-pypi", "--stage-draft"):
+        with pytest.raises(SystemExit, match="writer's distribution differs"):
+            cli(phase, *dist())
+    assert not any(action in {"POST", "PATCH", "upload"} for action, *_ in calls)
+
+
+def test_writer_rechecks_live_approval_and_attempt_artifact(promotion_service):
+    cli, (dist, upload), api, comments, calls, _, promote = promotion_service
+    promote()
+    upload()
+    api[f"{API}/actions/artifacts/555"]["expired"] = True
+    with pytest.raises(SystemExit, match="does not identify a live artifact"):
+        cli("--prepare-pypi", *dist())
+    api[f"{API}/actions/artifacts/555"]["expired"] = False
+    cli("--stage-draft", *dist())
+    comments[0]["isMinimized"] = True
+    with pytest.raises(SystemExit, match="qualification record edited"):
+        cli("--publish-draft", "42", *dist())
+    assert not any(action == "PATCH" for action, *_ in calls)
+
+
+def revoke_qualification(comments, change):
+    if change == "managed expiry":
+        publication.datetime.current = datetime.fromisoformat(
+            "2026-12-26T01:00:00+00:00"
+        )
+    else:
+        managed = change == "managed revocation"
+        prefix = (
+            "CASHEW MANAGED REVOCATION v1\n"
+            if managed
+            else ("CASHEW RELEASE QUALIFICATION REVOCATION v1\n")
+        )
+        comments.append(
+            {
+                **comments[0],
+                "id": "IC_revocation",
+                "body": prefix
+                + json.dumps({"approval_url": comments[1 if managed else 0]["url"]}),
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "phase", [("--prepare-pypi",), ("--stage-draft",), ("--publish-draft", "42")]
+)
+@pytest.mark.parametrize(
+    "change", ["managed revocation", "managed expiry", "promotion revocation"]
+)
+def test_joint_approval_snapshot_follows_slow_verification(
+    promotion_service, monkeypatch, phase, change
+):
+    cli, (dist, upload), _, comments, calls, _, promote = promotion_service
+    promote()
+    upload()
+    if phase[0] == "--publish-draft":
+        cli("--stage-draft", *dist())
+    calls.clear()
+    original = publication.check_promotion_files
+
+    def slow(*args):
+        original(*args)
+        revoke_qualification(comments, change)
+
+    monkeypatch.setattr(publication, "check_promotion_files", slow)
+    with pytest.raises(SystemExit, match="HOLD:.*approval|HOLD:.*qualification"):
+        cli(*phase, *dist())
+    assert not any(action in {"POST", "upload", "PATCH"} for action, *_ in calls)
+
+
+@pytest.mark.parametrize(
+    "change", ["managed revocation", "managed expiry", "promotion revocation"]
+)
+def test_approval_change_during_final_draft_read_stops_patch(
+    promotion_service, monkeypatch, change
+):
+    cli, (dist, upload), _, comments, calls, _, promote = promotion_service
+    promote()
+    upload()
+    cli("--stage-draft", *dist())
+    original = publication.github_json
+    draft_reads = 0
+
+    def github_json(url, **kwargs):
+        nonlocal draft_reads
+        result = original(url, **kwargs)
+        if url == f"{API}/releases/42" and kwargs.get("method", "GET") == "GET":
+            draft_reads += 1
+            if draft_reads == 2:
+                revoke_qualification(comments, change)
+        return result
+
+    monkeypatch.setattr(publication, "github_json", github_json)
+    with pytest.raises(
+        SystemExit, match=r"HOLD:.*(approval|qualification).*already public"
+    ):
+        cli("--publish-draft", "42", *dist())
+    assert draft_reads == 2
+    assert not any(action == "PATCH" for action, *_ in calls)
+
+
+@pytest.mark.parametrize(
+    ("when", "phase", "writes"),
+    [
+        ("issued artifact", ("--prepare-pypi",), []),
+        ("issued artifact", ("--stage-draft",), []),
+        ("draft POST", ("--stage-draft",), ["POST"]),
+        ("first upload", ("--stage-draft",), ["POST", "upload"]),
+        ("final draft GET", ("--publish-draft", "42"), []),
+    ],
+)
+@pytest.mark.parametrize(
+    "new_state",
+    [
+        {"run_attempt": 3},
+        {"status": "queued", "conclusion": None},
+        {"conclusion": "failure"},
+    ],
+)
+def test_managed_run_change_at_writer_boundary_blocks_further_writes(
+    promotion_service, monkeypatch, when, phase, writes, new_state
+):
+    cli, (dist, upload), api, _, calls, _, promote = promotion_service
+    promote()
+    upload()
+    if phase[0] == "--publish-draft":
+        cli("--stage-draft", *dist())
+    calls.clear()
+    original_json = publication.github_json
+    original_request = publication.github_request
+    draft_reads = 0
+
+    def change_run():
+        api[f"{API}/actions/runs/8"].update(new_state)
+
+    def github_json(url, **kwargs):
+        nonlocal draft_reads
+        result = original_json(url, **kwargs)
+        method = kwargs.get("method", "GET")
+        if url == f"{API}/releases/42" and method == "GET":
+            draft_reads += 1
+            if when == "final draft GET" and draft_reads == 2:
+                change_run()
+        if (when == "issued artifact" and url == f"{API}/actions/artifacts/555") or (
+            when == "draft POST" and method == "POST"
+        ):
+            change_run()
+        return result
+
+    def github_request(*args, **kwargs):
+        yield from original_request(*args, **kwargs)
+        if when == "first upload" and kwargs.get("upload"):
+            change_run()
+
+    monkeypatch.setattr(publication, "github_json", github_json)
+    monkeypatch.setattr(publication, "github_request", github_request)
+    with pytest.raises(SystemExit, match="HOLD:.*managed run .* changed"):
+        cli(*phase, *dist())
+    assert [
+        action for action, *_ in calls if action in {"POST", "upload", "PATCH"}
+    ] == writes
+
+
+@pytest.mark.parametrize("when", ["draft POST", "first upload"])
+@pytest.mark.parametrize(
+    "change", ["managed revocation", "managed expiry", "promotion revocation"]
+)
+def test_authority_change_after_github_write_stops_next_write(
+    promotion_service, monkeypatch, when, change
+):
+    cli, (dist, upload), _, comments, calls, _, promote = promotion_service
+    promote()
+    upload()
+    original_json, original_request = (
+        publication.github_json,
+        publication.github_request,
+    )
+
+    def github_json(url, **kwargs):
+        result = original_json(url, **kwargs)
+        if kwargs.get("method") == "POST" and when == "draft POST":
+            revoke_qualification(comments, change)
+        return result
+
+    def github_request(*args, **kwargs):
+        yield from original_request(*args, **kwargs)
+        if kwargs.get("upload") and when == "first upload":
+            revoke_qualification(comments, change)
+
+    monkeypatch.setattr(publication, "github_json", github_json)
+    monkeypatch.setattr(publication, "github_request", github_request)
+    with pytest.raises(SystemExit, match="HOLD:.*publication may be partial"):
+        cli("--stage-draft", *dist())
+    assert [
+        action for action, *_ in calls if action in {"POST", "upload", "PATCH"}
+    ] == (["POST"] if when == "draft POST" else ["POST", "upload"])
+
+
+@pytest.mark.parametrize(
+    "phase",
+    [
+        ("--resolve-promotion",),
+        ("--prepare-pypi",),
+        ("--stage-draft",),
+        ("--publish-draft", "42"),
+    ],
+)
+def test_revocation_during_actions_lookup_cannot_pass(
+    promotion_service, monkeypatch, phase
+):
+    cli, (dist, upload), _, comments, calls, _, promote = promotion_service
+    args = ()
+    if phase[0] != "--resolve-promotion":
+        promote()
+        upload()
+        args = dist()
+    if phase[0] == "--publish-draft":
+        cli("--stage-draft", *args)
+    calls.clear()
+    original = publication.github_json
+
+    def api(url, **kwargs):
+        result = original(url, **kwargs)
+        if url.endswith("/actions/artifacts/444"):
+            revoke_qualification(comments, "promotion revocation")
+        return result
+
+    monkeypatch.setattr(publication, "github_json", api)
+    with pytest.raises(SystemExit, match="HOLD: qualification record edited, revoked"):
+        cli(*phase, *args)
+    assert not any(action in {"POST", "upload", "PATCH"} for action, *_ in calls)
+
+
+@pytest.mark.parametrize("replacement", ["none", "before readback", "while streaming"])
+def test_credentialless_readback_binds_exact_tag_object(
+    promotion_service, public, monkeypatch, replacement
+):
+    cli, (dist, upload), _, _, _, _, promote = promotion_service
+    promote()
+    upload()
+    cli("--stage-draft", *dist())
+    cli("--publish-draft", "42", *dist())
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    _, _, release, metadata, _, _ = public
+    release["id"] = 42
+    ref = metadata[f"{API}/git/ref/tags/{TAG}"]
+    ref["ref"] = f"refs/tags/{TAG}"
+    for tag_object in ("b" * 40, "c" * 40):
+        metadata[f"{API}/git/tags/{tag_object}"] = {
+            "sha": tag_object,
+            "tag": TAG,
+            "object": {"type": "commit", "sha": SHA},
+        }
+    if replacement == "before readback":
+        ref["object"]["sha"] = "c" * 40
+    elif replacement == "while streaming":
+        original = publication.fetch
+
+        def move(*args):
+            yield from original(*args)
+            ref["object"]["sha"] = "c" * 40
+
+        monkeypatch.setattr(publication, "fetch", move)
+    if replacement == "none":
+        cli("--include-github", "--release-id", "42", *dist())
+    else:
+        with pytest.raises(
+            SystemExit, match="HOLD: public release tag object changed.*already public"
+        ):
+            cli("--include-github", "--release-id", "42", *dist())
+
+
+def test_release_workflow_reemits_under_current_attempt_without_writer_access():
+    path = SCRIPT.parents[1] / ".github/workflows/release.yml"
+    workflow = yaml.safe_load(path.read_text())
+    setup = workflow[True]["workflow_dispatch"]["inputs"]["verify_promotion"]
+    assert setup["type"] == "boolean" and setup["default"] is False
+    jobs = workflow["jobs"]
+    build = jobs["build"]
+    assert build["permissions"] == {
+        "actions": "read",
+        "contents": "read",
+        "issues": "read",
+    }
+    steps = {step.get("id", step.get("name")): step for step in build["steps"]}
+    assert steps["Build wheel and sdist"]["if"] == "env.PROMOTE_REHEARSAL == 'false'"
+    download = steps["Download exact qualified wheel and sdist"]
+    assert download["if"] == "env.PROMOTE_REHEARSAL == 'true'"
+    assert download["with"]["run-id"] == "${{ steps.rehearsal.outputs.run-id }}"
+    assert (
+        download["with"]["artifact-ids"] == "${{ steps.rehearsal.outputs.artifact-id }}"
+    )
+    assert download["with"]["digest-mismatch"] == "error"
+    names = list(steps)
+    assert (
+        names.index("rehearsal")
+        < names.index("verify-promotion")
+        < names.index("upload")
+    )
+    assert steps["upload"]["with"]["name"] == "dist-${{ github.run_attempt }}"
+    assert steps["upload"]["with"]["path"] == download["with"]["path"] == "dist/"
+    assert not steps["upload"]["with"].get("overwrite", False)
+    assert build["outputs"]["dist-id"] == "${{ steps.upload.outputs.artifact-id }}"
+    for name in ("verify-dist", "verify-wheel-host", "publish-pypi", "github-release"):
+        job = jobs[name]
+        downloads = [
+            step
+            for step in job["steps"]
+            if step.get("uses") == "actions/download-artifact@v8"
+        ]
+        (readback,) = downloads
+        assert readback["with"]["artifact-ids"] == "${{ needs.build.outputs.dist-id }}"
+        assert (
+            "needs.build.outputs.built-attempt == format('{0}', github.run_attempt)"
+            in job["if"]
+        )
+    for name in ("publish-pypi", "github-release"):
+        condition = jobs[name]["if"]
+        assert "github.event_name == 'push' && github.ref_type == 'tag'" in condition
+        assert "needs.build.outputs.stable-tag-push == 'true'" in condition
+        assert "needs.build.outputs.promotion != ''" in condition
+    assert "publish-pypi" in jobs["github-release"]["needs"]

@@ -13,8 +13,9 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterable
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -36,6 +37,15 @@ CHUNK_SIZE = 1024 * 1024
 MAX_JSON = 2 * CHUNK_SIZE
 UPGRADE_GUIDE = "docs/cron-upgrade.md"
 UPGRADE_ANCHOR = "migrate-an-unmarked-sleep-job"
+CommentCheck = Callable[[list[dict[str, Any]]], None]
+PromotionCheck = tuple[str | None, CommentCheck]
+
+
+class ManagedEvidence(NamedTuple):
+    payload: bytes
+    cutoff: datetime
+    run_id: int
+    attempt: int
 
 
 class File(NamedTuple):
@@ -339,8 +349,9 @@ def verify_public(
     release_id: int | None = None,
     *,
     notes_digest: str | None = None,
+    tag_object_sha: str | None = None,
 ) -> None:
-    verify_tag(tag, sha)
+    verify_public_tag_object(tag, sha, tag_object_sha)
     version = tag[1:]
     pypi = public_json(
         f"https://pypi.org/pypi/hermes-cashew/{version}/json", "pypi.org"
@@ -361,7 +372,20 @@ def verify_public(
         )
         require_release_notes(release, tag, sha, notes_digest)
         verify_files(release["assets"], expected, tag=tag, source="GitHub")
-    verify_tag(tag, sha)
+    verify_public_tag_object(tag, sha, tag_object_sha)
+
+
+def verify_public_tag_object(tag: str, sha: str, expected_object: str | None) -> None:
+    if expected_object is None:
+        verify_tag(tag, sha)
+    else:
+        from release_promotion import tag_object
+
+        require(
+            tag_object(lambda url: public_json(url, "api.github.com"), sha)
+            == expected_object,
+            "public release tag object changed since the original push",
+        )
 
 
 def exact_id(value: object) -> int:
@@ -486,31 +510,193 @@ def draft_snapshot(draft: dict) -> tuple:
     return draft["name"], draft["body"], assets
 
 
-def verify_managed(stage: str) -> None:
+def verify_managed(stage: str, *, defer: bool = False) -> ManagedEvidence | None:
     script = Path(__file__).with_name("verify-managed-release.py").resolve()
-    subprocess.run(
-        [sys.executable, "-E", "-B", str(script), "--publish", stage],
+    args = [sys.executable, "-E", "-B", str(script), "--publish", stage]
+    if defer:
+        args.append("--defer-approvals")
+    result = subprocess.run(
+        args,
         cwd=script.parent.parent,
         check=True,
+        stdout=subprocess.PIPE if defer else None,
         timeout=120,
+    )
+    if not defer:
+        return None
+    evidence = json.loads(result.stdout)
+    verdict = evidence["verdict"]
+    require(
+        verdict == os.environ["EXPECTED_MANAGED_VERDICT"]
+        and re.fullmatch(r"[1-9][0-9]{0,18}:[1-9][0-9]{0,18}:[1-9][0-9]{0,18}", verdict)
+        is not None,
+        "invalid prepared managed verdict identity",
+    )
+    run_id, attempt, _ = map(int, verdict.split(":"))
+    return ManagedEvidence(
+        evidence["payload"].encode(),
+        datetime.fromisoformat(evidence["cutoff"]),
+        run_id,
+        attempt,
     )
 
 
-def prepare_pypi(tag: str, sha: str) -> None:
+def promotion_api(url: str) -> dict[str, Any]:
+    result = github_json(url)
+    if not isinstance(result, dict):
+        raise ValueError("expected an Actions or Git ref response object")
+    return result
+
+
+def promotion_state(
+    sha: str, *, issued: bool = False
+) -> tuple[dict[str, Any], str, str | None, CommentCheck]:
+    import release_promotion as promotion
+
+    return promotion.live(
+        promotion_api, sha, issued_id=promotion.env_id("DIST_ID") if issued else None
+    )
+
+
+def require_promoted_files(
+    tag: str, sha: str, directory: Path | None, expected: dict[str, File] | None = None
+) -> PromotionCheck | None:
+    if tag != "v0.11.0":
+        return None
+    record, receipt, tag_object, confirm = promotion_state(sha, issued=True)
+    require(
+        receipt == os.environ["EXPECTED_PROMOTION"], "promotion approval or run changed"
+    )
+    files = promotion_files(record)
+    reason = "writer's distribution differs from approved rehearsal"
+    require(expected is None or expected == files, reason)
+    check_promotion_files(directory, files, reason)
+    return tag_object, confirm
+
+
+def promotion_files(record: dict) -> dict[str, File]:
+    return {
+        filename: File(item["size"], item["sha256"])
+        for filename, item in record["files"].items()
+    }
+
+
+def verify_writer_approvals(
+    sha: str, managed: ManagedEvidence | None, promotion: PromotionCheck | None
+) -> None:
+    if promotion is None:
+        return
+    from managed_admission import approval_comments, verify_evidence
+
+    if managed is None:
+        raise ValueError("missing prepared managed approval evidence")
+    current = promotion_api(f"{GITHUB_API}/actions/runs/{managed.run_id}")
+    require(
+        type(current["id"]) is int
+        and current["id"] == managed.run_id
+        and type(current["run_attempt"]) is int
+        and current["run_attempt"] == managed.attempt
+        and current["head_sha"] == sha
+        and current["head_branch"] == "main"
+        and current["event"] == "workflow_dispatch"
+        and current["repository"]["full_name"] == REPO
+        and current["head_repository"]["full_name"] == REPO
+        and current["status"] == "completed"
+        and current["conclusion"] == "success",
+        f"managed run {managed.run_id}, attempt {managed.attempt}, changed or is no longer successful",
+    )
+    _, confirm = promotion
+    # Check the shared tracker after artifact and current-attempt I/O.
+    comments = approval_comments()
+    verify_evidence(
+        managed.payload, sha, comments, datetime.now(timezone.utc), managed.cutoff
+    )
+    confirm(comments)
+
+
+def require_writer_tag(tag: str, sha: str, promotion: PromotionCheck | None) -> None:
+    if promotion is None:
+        verify_tag(tag, sha)
+    else:
+        from release_promotion import tag_object
+
+        require(
+            tag_object(promotion_api, sha) == promotion[0],
+            "approved tag object changed",
+        )
+
+
+def check_promotion_files(
+    directory: Path | None, files: dict[str, File], reason: str
+) -> None:
+    require(
+        directory is not None
+        and not directory.is_symlink()
+        and set(p.name for p in directory.iterdir()) == set(files)
+        and all(
+            (directory / name).is_file()
+            and not (directory / name).is_symlink()
+            and (directory / name).stat().st_size == file.size
+            for name, file in files.items()
+        )
+        and expected_files(directory, "0.11.0") == files,
+        reason,
+    )
+
+
+def resolve_promotion(sha: str, directory: Path | None, *, verify: bool) -> None:
+    from managed_admission import approval_comments
+    from release_promotion import require_checkout
+
+    require_checkout(sha)
+    if not verify:
+        require(
+            not Path("dist").exists() and not Path("dist").is_symlink(),
+            "promotion requires an empty dist destination",
+        )
+    record, receipt, _, confirm = promotion_state(sha)
+    if verify:
+        require(
+            receipt == os.environ["EXPECTED_PROMOTION"],
+            "promotion approval or run changed",
+        )
+        check_promotion_files(
+            directory,
+            promotion_files(record),
+            "downloaded distribution differs from approved rehearsal",
+        )
+        output = f"promotion={receipt}\n"
+    else:
+        output = (
+            f"run-id={record['run_id']}\nartifact-id={record['artifact_id']}\n"
+            f"promotion={receipt}\n"
+        )
+    confirm(approval_comments())
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as outputs:
+        outputs.write(output)
+
+
+def prepare_pypi(tag: str, sha: str, directory: Path | None = None) -> None:
     verify_tag(tag, sha)
-    verify_managed("pypi")
+    managed = verify_managed("pypi", defer=tag == "v0.11.0")
     require_default_head(sha)
     validate_upgrade_warning(tag, sha)
-    verify_tag(tag, sha)
+    promotion = require_promoted_files(tag, sha, directory)
+    verify_writer_approvals(sha, managed, promotion)
+    require_writer_tag(tag, sha, promotion)
 
 
 def stage_draft(tag: str, sha: str, expected: dict[str, File], directory: Path) -> None:
     wait_for_public(lambda: verify_public(tag, sha, expected, False), time.sleep)
     require_unique_release(tag)
-    verify_managed("github")
+    managed = verify_managed("github", defer=tag == "v0.11.0")
     require_default_head(sha)
     validate_upgrade_warning(tag, sha)
-    verify_tag(tag, sha)
+    promotion = require_promoted_files(tag, sha, directory, expected)
+    if promotion is not None:
+        require_unique_release(tag)
+    verify_writer_approvals(sha, managed, promotion)
+    require_writer_tag(tag, sha, promotion)
     warning = upgrade_warning(tag, sha)
     draft = github_json(
         f"{GITHUB_API}/releases",
@@ -532,6 +718,9 @@ def stage_draft(tag: str, sha: str, expected: dict[str, File], directory: Path) 
     require_release(draft, release_id, tag, draft=True)
     body_digest = require_release_notes(draft, tag, sha)
     require(draft["assets"] == [], "expected a newly created empty GitHub draft")
+    verify_writer_approvals(sha, managed, promotion)
+    if promotion is not None:
+        require_writer_tag(tag, sha, promotion)
     if body_digest is not None:
         path, identity = notes_receipt(tag, sha, release_id)
         with path.open("x", encoding="utf-8") as receipt:
@@ -540,7 +729,8 @@ def stage_draft(tag: str, sha: str, expected: dict[str, File], directory: Path) 
         data = (directory / name).read_bytes()
         require(digest([data]) == local, f"local artifact changed: {name}")
         query = urlencode({"name": name})
-        verify_tag(tag, sha)
+        verify_writer_approvals(sha, managed, promotion)
+        require_writer_tag(tag, sha, promotion)
         asset = json.loads(
             b"".join(
                 github_request(
@@ -561,7 +751,11 @@ def stage_draft(tag: str, sha: str, expected: dict[str, File], directory: Path) 
 
 
 def publish_draft(
-    tag: str, sha: str, expected: dict[str, File], release_id: int
+    tag: str,
+    sha: str,
+    expected: dict[str, File],
+    release_id: int,
+    directory: Path | None = None,
 ) -> None:
     endpoint = f"{GITHUB_API}/releases/{release_id}"
     notes_digest = load_notes_digest(tag, sha, release_id)
@@ -572,8 +766,9 @@ def publish_draft(
     require_release_notes(draft, tag, sha, notes_digest)
     snapshot = draft_snapshot(draft)
     verify_files(draft["assets"], expected, tag=tag, source="GitHub", draft=True)
-    verify_managed("github")
+    managed = verify_managed("github", defer=tag == "v0.11.0")
     require_default_head(sha)
+    promotion = require_promoted_files(tag, sha, directory, expected)
     require_unique_release(tag, release_id)
     current = github_json(endpoint)
     require_release(current, release_id, tag, draft=True)
@@ -582,7 +777,8 @@ def publish_draft(
         "GitHub draft changed after asset verification",
     )
     require_release_notes(current, tag, sha, notes_digest)
-    verify_tag(tag, sha)
+    verify_writer_approvals(sha, managed, promotion)
+    require_writer_tag(tag, sha, promotion)
     published = github_json(endpoint, method="PATCH", body={"draft": False})
     require_release(published, release_id, tag, draft=False)
     require_release_notes(published, tag, sha, notes_digest)
@@ -609,6 +805,8 @@ def main() -> None:
     phase.add_argument("--prepare-pypi", action="store_true")
     phase.add_argument("--stage-draft", action="store_true")
     phase.add_argument("--publish-draft", type=int)
+    phase.add_argument("--resolve-promotion", action="store_true")
+    phase.add_argument("--verify-promoted-dist", action="store_true")
     parser.add_argument("--release-id", type=int)
     args = parser.parse_args()
     try:
@@ -616,11 +814,14 @@ def main() -> None:
         require(
             os.environ["GITHUB_REPOSITORY"] == REPO, "unexpected release repository"
         )
-        require(STABLE_TAG.fullmatch(tag) is not None, "expected a stable release tag")
         require(
             re.fullmatch(r"[0-9a-f]{40}", sha) is not None,
             "expected an exact release SHA",
         )
+        if args.resolve_promotion or args.verify_promoted_dist:
+            resolve_promotion(sha, args.dist, verify=args.verify_promoted_dist)
+            return
+        require(STABLE_TAG.fullmatch(tag) is not None, "expected a stable release tag")
         if args.prepare_pypi or args.stage_draft or args.publish_draft is not None:
             require(
                 os.environ["GITHUB_EVENT_NAME"] == "push"
@@ -628,22 +829,26 @@ def main() -> None:
                 "publication requires a tag push",
             )
         if args.prepare_pypi:
-            prepare_pypi(tag, sha)
+            prepare_pypi(tag, sha, args.dist)
         else:
             require(args.dist is not None, "expected an issued dist directory")
             files = expected_files(args.dist, tag[1:])
             if args.stage_draft:
                 stage_draft(tag, sha, files, args.dist)
             elif args.publish_draft is not None:
-                publish_draft(tag, sha, files, exact_id(args.publish_draft))
+                publish_draft(tag, sha, files, exact_id(args.publish_draft), args.dist)
             else:
                 if args.release_id is not None:
                     exact_id(args.release_id)
                 notes_digest = None
+                tag_object_sha = None
                 if args.include_github and tag == "v0.11.0":
+                    from release_promotion import event_payload, pushed_tag_object
+
                     notes_digest = load_notes_digest(
                         tag, sha, exact_id(args.release_id)
                     )
+                    tag_object_sha = pushed_tag_object(event_payload())
                 wait_for_public(
                     lambda: verify_public(
                         tag,
@@ -652,6 +857,7 @@ def main() -> None:
                         args.include_github,
                         args.release_id,
                         notes_digest=notes_digest,
+                        tag_object_sha=tag_object_sha,
                     ),
                     time.sleep,
                 )
@@ -664,9 +870,10 @@ def main() -> None:
         NotAvailableError,
         subprocess.SubprocessError,
     ) as exc:
-        raise SystemExit(
-            f"HOLD: {exc}; reconcile both destinations before any corrective write"
-        ) from None
+        reason = f"HOLD: {exc}; reconcile both destinations before any corrective write"
+        if args.stage_draft or args.publish_draft is not None or args.include_github:
+            reason += " (publication may be partial or already public)"
+        raise SystemExit(reason) from None
 
 
 if __name__ == "__main__":

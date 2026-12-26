@@ -279,14 +279,14 @@ def verify_evidence(
         )
 
 
-def verify_artifact(
+def load_artifact(
     repo: str,
     candidate: str,
     run_id: int,
     attempt: int,
     started: datetime,
     cutoff: datetime,
-) -> None:
+) -> bytes:
     if repo != REPOSITORY or type(run_id) is not int or type(attempt) is not int:
         raise ValueError(
             "admission evidence must be from the canonical managed attempt"
@@ -339,6 +339,18 @@ def verify_artifact(
             payload = zipped.read(item)
     except zipfile.BadZipFile as exc:
         raise ValueError("invalid managed admission archive") from exc
+    return payload
+
+
+def verify_artifact(
+    repo: str,
+    candidate: str,
+    run_id: int,
+    attempt: int,
+    started: datetime,
+    cutoff: datetime,
+) -> None:
+    payload = load_artifact(repo, candidate, run_id, attempt, started, cutoff)
     comments = approval_comments()
     verify_evidence(payload, candidate, comments, datetime.now(timezone.utc), cutoff)
 

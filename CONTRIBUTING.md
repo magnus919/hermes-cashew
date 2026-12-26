@@ -296,6 +296,9 @@ dependencies; all declared requirements must survive Hermes' index-only admissio
    revalidates its original approvals. Confirm both publication jobs are
    skipped. If the candidate changes or approval is missing, expired, edited,
    or revoked, hold and repeat qualification and preflight as applicable.
+   For v0.11.0, follow the [two-dispatch artifact promotion procedure](docs/release-artifact-promotion.md)
+   instead of the single Release preflight: build and qualify the files first,
+   then verify their promotion after the maintainer records qualification.
    A successful preflight does not authorize tagging; obtain tag approval
    separately before pushing `vX.Y.Z`.
 3. CI runs tests, builds once, and validates the wheel and sdist from the
@@ -317,6 +320,9 @@ dependencies; all declared requirements must survive Hermes' index-only admissio
    and bytes match, and checks for preexisting releases and drafts using an
    authenticated read. CI rechecks approval and tag before creating a fresh
    draft with release notes, then uploads that wheel and sdist to its exact ID.
+   For v0.11.0, both approval families are checked from a fresh tracker read
+   after draft creation and before each upload. These checks are not atomic
+   with the corresponding writes.
    After upload, CI checks the exact draft ID, tag, and both downloaded assets
    against the immutable artifact and public PyPI bytes. After rechecking live
    approvals, it rereads the exact draft and checks that its notes and asset

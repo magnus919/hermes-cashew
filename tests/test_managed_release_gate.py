@@ -302,6 +302,7 @@ def publication(actions, monkeypatch, tmp_path):
             ],
         }
     ).encode()
+    store["evidence"] = evidence
     monkeypatch.setitem(sys.modules, "managed_admission", admission)
     monkeypatch.setattr(
         admission,
@@ -399,6 +400,33 @@ def test_preflight_does_not_emit_attempt_when_admission_fails(
     with pytest.raises(SystemExit, match="HOLD:.*maintainer approval"):
         gate.main()
     assert not (tmp_path / "outputs").exists()
+
+
+def test_deferred_joint_recheck_only_hands_off_exact_evidence(
+    publication, monkeypatch, capsys, tmp_path
+):
+    calls = []
+
+    def load(*args):
+        calls.append(args)
+        return publication["evidence"]
+
+    monkeypatch.setattr(admission, "load_artifact", load)
+    monkeypatch.setattr(
+        sys, "argv", [str(SCRIPT), "--publish", "github", "--defer-approvals"]
+    )
+    gate.main()
+    ((repo, sha, run, attempt, _, cutoff),) = calls
+    assert (repo, sha, run, attempt) == (REPO, SHA, 8, 2)
+    assert json.loads(capsys.readouterr().out) == {
+        "payload": publication["evidence"].decode(),
+        "cutoff": cutoff.isoformat(),
+        "verdict": "8:2:9",
+    }
+    assert not (tmp_path / "outputs").exists()
+    assert publication["api_calls"] == [
+        ("api.github.com", f"/repos/{REPO}/releases/tags/v0.11.0")
+    ]
 
 
 @pytest.mark.parametrize("stage", ["pypi", "github"])

@@ -180,6 +180,30 @@ and delegates to upstream only after explicit confirmation.
 Rows below are updated where that changes their status; historical evidence
 references are unchanged.
 
+The current [profile storage boundary](../plugins/memory/cashew/storage.py)
+retains Hermes' migration safeguards. A present model or dimension match
+does not prove a legacy index is usable: check exact ordinary float32 lengths
+and compare active ordinary and vec rows by ID and bytes when sqlite-vec is
+loadable. If the original node text can authorize re-embedding, prefer the
+pinned engine's migration under the exclusive graph/cache admission. Otherwise
+keep the original rows and expose keyword-only recall, including when the only
+surviving vector is an indexed row with no usable source. Already-decayed
+nodes are not candidates for re-embedding. The rebuild keeps their graph and
+decay audit history, while a unique SQLite snapshot of committed pages retains
+their original vectors and any committed WAL data. The latest pinned GC audit
+can explain a canonical vec row left behind after hard GC, but an unowned
+canonical row is otherwise ambiguous. A rowid-only index may be rebuilt only
+when all its vectors have byte-identical copies in the ordinary store. Failed
+postconditions restore the verified snapshot.
+
+The [storage parity tests](../tests/test_storage_migration_parity.py) cover
+malformed ordinary blobs, stale and legacy vec rows, unavailable source text,
+pinned decay history, restart idempotency, and repeated backup creation.
+The managed Hermes [migration probe](../integration/storage_migration_scenarios.py)
+seeds a separate synthetic graph under the previous release, then tests the
+installed candidate on disposable copies. It checks the actual restored custom
+graph read-only, independently of the candidate's profile and default graph.
+
 | Surface and evidence in `b14d7b0` | Original symptom / current responsibility | Upstream replacement and status | Decision, retirement prerequisite, and required regression |
 | --- | --- | --- | --- |
 | [`embedding_compat.py`](../plugins/memory/cashew/embedding_compat.py) and provider binding | The adapter must select the configured model, retain safe CPU fallback, and prevent one Hermes profile/session from inheriting another's backend state. | The selected source accepts injected service dependencies but does not expose that service to ordinary graph operations. Commit `394d6cffe308ba106df8db750248f1ff272bb814` only guards daemon dimension mismatch. | **Retain.** See [embedding model binding](#embedding-model-binding) for the readers, ordering, and individual removal criteria. |

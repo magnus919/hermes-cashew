@@ -192,6 +192,9 @@ def test_initialize_is_keyword_only_when_lock_inspection_needs_no_migration(
     import plugins.memory.cashew as cashew_module
 
     (tmp_path / "cashew.json").write_text("{}")
+    db_path = tmp_path / "cashew" / "brain.db"
+    db_path.parent.mkdir()
+    storage.ensure_db_schema(db_path)
     real_flock = locking.fcntl.flock
 
     def denied_lock(handle, operation):
@@ -205,9 +208,11 @@ def test_initialize_is_keyword_only_when_lock_inspection_needs_no_migration(
         "_bind_upstream_embedding",
         lambda *_, **__: _VerifiedSupervisor(),
     )
-    monkeypatch.setattr(storage, "ensure_db_schema", lambda *_: None)
-    monkeypatch.setattr(storage, "embedding_dimensions", lambda *_: (set(), None))
-    monkeypatch.setattr(storage, "_active_embedding_models", lambda *_: set())
+    monkeypatch.setattr(
+        storage,
+        "ensure_db_schema",
+        lambda *_: pytest.fail("schema bootstrap must not bypass the maintenance lock"),
+    )
     monkeypatch.setattr(
         storage,
         "repair_embedding_dimension",

@@ -467,22 +467,26 @@ def test_existing_vec_schema_without_extension_keeps_identity_ready(
     db_path = tmp_path / "cashew" / "brain.db"
     db_path.parent.mkdir(parents=True)
     _make_dimension_mismatch_db(db_path)
-    monkeypatch.setattr(
-        "plugins.memory.cashew._vendor.scripts.migrate_embeddings.migrate_embeddings",
-        _fake_migrate_to_1024,
-    )
-
     import sqlite_vec
 
     real_load = sqlite_vec.load
-    loads = 0
+    migrated = False
 
     def unavailable_after_migration(conn):
-        nonlocal loads
-        loads += 1
-        if loads == 1:
-            return real_load(conn)
-        raise RuntimeError("sqlite-vec unavailable")
+        if migrated:
+            raise RuntimeError("sqlite-vec unavailable")
+        return real_load(conn)
+
+    def migrate_and_lose_vec(*args, **kwargs):
+        nonlocal migrated
+        result = _fake_migrate_to_1024(*args, **kwargs)
+        migrated = True
+        return result
+
+    monkeypatch.setattr(
+        "plugins.memory.cashew._vendor.scripts.migrate_embeddings.migrate_embeddings",
+        migrate_and_lose_vec,
+    )
 
     embedded_queries: list[dict] = []
     persisted_extracts: list[dict] = []

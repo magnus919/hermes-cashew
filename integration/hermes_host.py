@@ -11,27 +11,52 @@ from pathlib import Path
 HERMES_110_REVISION = "064c0c9df2d1df27a813b5978bcd11fd757dcb2d"
 
 
+def _git_source(source: Path, *args: str) -> str:
+    env = {
+        "PATH": os.defpath,
+        "HOME": str(source),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_OPTIONAL_LOCKS": "0",
+    }
+    return subprocess.check_output(
+        ["git", "-C", str(source), "-c", "core.fsmonitor=false", *args],
+        text=True,
+        env=env,
+        timeout=60,
+    )
+
+
+def _reject_ignored_source(source: Path) -> None:
+    ignored = _git_source(
+        source,
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--directory",
+        "-z",
+    ).split("\0")
+    unexpected = [entry for entry in ignored if entry and entry != ".venv/"]
+    if unexpected:
+        raise ValueError(
+            f"Hermes checkout contains an ignored source input: {unexpected[0]}"
+        )
+
+
 def verify_hermes_110(source: Path) -> None:
-    """Reject the wrong commit, tracked modifications, or untracked Python."""
+    """Verify the exact tag, permitting only the host dependency virtualenv."""
     for args, expected in (
         (["rev-parse", "--show-toplevel"], str(source.resolve())),
         (["rev-parse", "HEAD"], HERMES_110_REVISION),
         (["status", "--porcelain", "--untracked-files=all"], ""),
     ):
-        env = {
-            "PATH": os.defpath,
-            "HOME": str(source),
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_OPTIONAL_LOCKS": "0",
-        }
-        actual = subprocess.check_output(
-            ["git", "-C", str(source), *args], text=True, env=env, timeout=60
-        ).strip()
+        actual = _git_source(source, *args).strip()
         if actual != expected:
             raise ValueError(
                 f"Hermes source failed git {' '.join(args)}: {actual[:400]}"
             )
+    _reject_ignored_source(source)
 
 
 def isolated_env(root: Path, home: Path, source: Path) -> dict[str, str]:
@@ -39,7 +64,17 @@ def isolated_env(root: Path, home: Path, source: Path) -> dict[str, str]:
     root, home, source = root.resolve(), home.resolve(), source.resolve()
     if home == root or not home.is_relative_to(root):
         raise ValueError("expected a disposable Hermes home below the lane root")
-    user = root / "user"
+    user, runtime = (root / "user").resolve(), (root / "runtime").resolve()
+    for location in (user, runtime):
+        if location == root or not location.is_relative_to(root):
+            raise ValueError(
+                "disposable user and runtime directories must stay below the lane root"
+            )
+    for lhs, rhs in ((home, user), (home, runtime), (user, runtime)):
+        if lhs.is_relative_to(rhs) or rhs.is_relative_to(lhs):
+            raise ValueError(
+                "disposable profile, user home, and runtime directories must not overlap"
+            )
     user.mkdir(parents=True, exist_ok=True)
     home.mkdir(parents=True, exist_ok=True)
     return {
@@ -47,7 +82,7 @@ def isolated_env(root: Path, home: Path, source: Path) -> dict[str, str]:
         "HOME": str(user),
         "USERPROFILE": str(user),
         "HERMES_HOME": str(home),
-        "HERMES_RUNTIME_DIR": str(root / "runtime"),
+        "HERMES_RUNTIME_DIR": str(runtime),
         "PYTHONPATH": str(source),
         "PYTHONNOUSERSITE": "1",
         "PYTHONDONTWRITEBYTECODE": "1",

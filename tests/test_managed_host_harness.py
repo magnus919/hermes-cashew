@@ -10,10 +10,36 @@ from pathlib import Path
 import pytest
 
 from integration.hermes_host import (
+    _reject_ignored_source,
     fixture_python,
     isolated_env,
     write_embedding_fixture,
 )
+
+
+def test_only_dependency_virtualenv_may_be_ignored_in_host_checkout(
+    tmp_path: Path,
+) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, timeout=30)
+    (tmp_path / ".git/info/exclude").write_text(".venv\n-generated.py\n")
+    (tmp_path / ".venv").mkdir()
+    (tmp_path / ".venv/bootstrap.py").touch()
+    _reject_ignored_source(tmp_path)
+    (tmp_path / "-generated.py").touch()
+    with pytest.raises(ValueError, match="ignored source input: -generated.py"):
+        _reject_ignored_source(tmp_path)
+
+
+@pytest.mark.parametrize("name", ["home", "user", "runtime"])
+def test_reused_lane_refuses_symlinks_to_outside_paths(
+    tmp_path: Path, name: str
+) -> None:
+    root, outside = tmp_path / "lane", tmp_path / "outside"
+    root.mkdir()
+    (root / name).symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="disposable"):
+        isolated_env(root, root / "home", tmp_path)
+    assert not outside.exists()
 
 
 def test_clean_environment_ignores_ambient_profile_and_credentials(

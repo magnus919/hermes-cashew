@@ -12,9 +12,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from unittest.mock import MagicMock
 
 import pytest
+
+from plugins.memory.cashew import CashewMemoryProvider
+from plugins.memory.cashew._vendor.core import db
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -122,7 +126,7 @@ def tmp_db(tmp_path) -> str:
 def provider_with_llm(tmp_db, monkeypatch) -> MagicMock:
     """A CashewMemoryProvider-like mock with model_fn wired and db_path set.
 
-    We mock the provider's on_pre_compress dependencies (core.session, core.embeddings)
+    We mock the provider's on_pre_compress dependencies (node writes and embedding)
     and verify calls rather than exercising the real upstream.
     """
     # Mock the upstream functions that _create_insight_nodes uses
@@ -134,7 +138,7 @@ def provider_with_llm(tmp_db, monkeypatch) -> MagicMock:
         "plugins.memory.cashew._vendor.core.session._create_node", fake_create_node
     )
     monkeypatch.setattr(
-        "plugins.memory.cashew._vendor.core.session._set_node_tags", fake_set_tags
+        "plugins.memory.cashew._vendor.core.db.set_node_tags", fake_set_tags
     )
     monkeypatch.setattr(
         "plugins.memory.cashew._vendor.core.embeddings.embed_nodes", fake_embed_nodes
@@ -167,6 +171,73 @@ def provider_without_llm(tmp_db) -> MagicMock:
     provider._config.ai_domain = "test_ai"
     provider._embedding_identity_ready = True
     return provider
+
+
+@pytest.mark.parametrize("tag_write_fails", [False, True])
+def test_insight_tags_use_public_writer_and_commit(tmp_path, mocker, tag_write_fails):
+    provider = CashewMemoryProvider()
+    provider.save_config({}, str(tmp_path))
+    provider.initialize("session", hermes_home=str(tmp_path))
+    graph_path = str(provider._db_path)
+    model = mocker.Mock(
+        return_value=json.dumps(
+            [
+                {
+                    "content": "  First insight  ",
+                    "type": "observation",
+                    "domain": "work",
+                    "tags": [" Zeta ", "", "ALPHA", "  ", "zeta"],
+                },
+                {"content": "No tags", "tags": []},
+                {"content": "Whitespace tags", "tags": ["  "]},
+            ]
+        )
+    )
+    provider._model_fn = model
+    real_set_tags = db.set_node_tags
+
+    def set_tags(conn, node_id, tags):
+        real_set_tags(conn, node_id, tags)
+        if tag_write_fails and tags:
+            raise sqlite3.OperationalError("synthetic tag write failure")
+
+    public_writer = mocker.patch.object(db, "set_node_tags", side_effect=set_tags)
+    persist = mocker.spy(provider, "_create_insight_nodes")
+    embed = mocker.patch("plugins.memory.cashew._vendor.core.embeddings.embed_nodes")
+    try:
+        result = provider.on_pre_compress(_sample_messages())
+        assert result == (
+            "Cashew insight extraction:\n-   First insight  \n"
+            "- No tags\n- Whitespace tags"
+        )
+        assert persist.spy_return == (2 if tag_write_fails else 3)
+        model.assert_called_once()
+        embed.assert_called_once_with(graph_path)
+        assert [call.args[2] for call in public_writer.call_args_list] == [
+            "zeta,alpha,zeta",
+            "",
+        ]
+        with closing(sqlite3.connect(graph_path)) as conn:
+            rows = conn.execute(
+                "SELECT content, node_type, domain, source_file, tags "
+                "FROM thought_nodes ORDER BY content"
+            ).fetchall()
+            assert rows == [
+                (
+                    "First insight",
+                    "observation",
+                    "work",
+                    "pre_compress",
+                    None if tag_write_fails else "zeta,alpha,zeta",
+                ),
+                ("No tags", "insight", "user", "pre_compress", None),
+                ("Whitespace tags", "insight", "user", "pre_compress", ""),
+            ]
+            assert conn.execute("SELECT COUNT(*) FROM derivation_edges").fetchone() == (
+                0,
+            )
+    finally:
+        provider.shutdown()
 
 
 # ── Tests: Contract ──────────────────────────────────────────────────────────
@@ -258,7 +329,7 @@ class TestLLMPath:
             "plugins.memory.cashew._vendor.core.session._create_node", _fake_create
         )
         monkeypatch.setattr(
-            "plugins.memory.cashew._vendor.core.session._set_node_tags", MagicMock()
+            "plugins.memory.cashew._vendor.core.db.set_node_tags", MagicMock()
         )
         monkeypatch.setattr(
             "plugins.memory.cashew._vendor.core.embeddings.embed_nodes", MagicMock()

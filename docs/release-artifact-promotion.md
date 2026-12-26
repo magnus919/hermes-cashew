@@ -9,9 +9,10 @@ run does not rebuild or fall back to different files.
    writers must skip. Record the successful exact run, attempt, and
    `dist-<attempt>` artifact ID. Independently qualify the files downloaded
    from that artifact, and record their filename, byte length and SHA-256.
-3. The repository owner personally posts one plain-text qualification comment
-   on [#272](https://github.com/magnus919/hermes-cashew/issues/272). The first
-   line is `CASHEW RELEASE QUALIFICATION v1`. The rest is a JSON object with
+3. The repository owner approves the exact qualified bytes and posts one
+   plain-text qualification comment on [#272](https://github.com/magnus919/hermes-cashew/issues/272),
+   or separately authorizes [Droid to deliver that exact comment with a public disclosure](managed-admission.md#delegated-delivery-of-owner-decisions).
+   The first line is `CASHEW RELEASE QUALIFICATION v1`. The rest is a JSON object with
    exactly `candidate` (the full Git SHA), `run_id`, `attempt`, `artifact_id`
    (positive JSON integers), and `files`. The `files` object keys are exactly
    `hermes_cashew-0.11.0-py3-none-any.whl` and `hermes_cashew-0.11.0.tar.gz`;
@@ -43,11 +44,16 @@ run does not rebuild or fall back to different files.
    request. The credentialless final check verifies the same exact tag object
    from the original push, not only the commit it points to.
 
-To revoke, personally post `CASHEW RELEASE QUALIFICATION REVOCATION v1`
-followed by one JSON object with only `approval_url` (the comment permalink).
-Keep the revocation visible and withdraw the original receipt by deleting or
-minimizing it. The workflow sees current comment state, not a permanent audit
-history: deleting the revocation or editing away its marker can hide it.
+The owner can revoke either a direct or a delegated qualification: post
+`CASHEW RELEASE QUALIFICATION REVOCATION v1` followed by one JSON object
+with only `approval_url` (the comment permalink). Keep the revocation
+comment visible, unedited and unminimized. Withdraw the original qualification
+receipt by deleting or minimizing it, not the revocation comment. An edited
+or minimized owner revocation that still begins with the marker blocks
+promotion even for another candidate: the validator checks revocations
+before selecting a candidate's qualification record. The workflow sees
+current comment state, not a permanent audit history: deleting the
+revocation or editing away its marker can hide it.
 The draft, managed run, comment, and ref reads are not atomic with one
 another or with the following writes.
 Editing, deleting, minimizing, or adding a second qualification record for the

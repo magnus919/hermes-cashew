@@ -289,7 +289,9 @@ edit bundled engine algorithms. The release workflow rejects direct URL runtime
 dependencies; all declared requirements must survive Hermes' index-only admission.
 
 1. Version is bumped in `pyproject.toml` and `CHANGELOG.md` is updated
-2. Dispatch managed qualification on `main` for the exact release commit.
+2. Collect the required [scoped owner approvals](docs/managed-admission.md)
+   and separately authorize dispatching managed qualification on `main` for
+   the exact release commit.
    After it succeeds, manually dispatch the Release workflow on that same
    exact commit immediately before tagging. Confirm the nonpublishing run
    retrieves admission evidence from the current managed attempt and
@@ -298,7 +300,9 @@ dependencies; all declared requirements must survive Hermes' index-only admissio
    or revoked, hold and repeat qualification and preflight as applicable.
    For v0.11.0, follow the [two-dispatch artifact promotion procedure](docs/release-artifact-promotion.md)
    instead of the single Release preflight: build and qualify the files first,
-   then verify their promotion after the maintainer records qualification.
+   then verify their promotion after the repository owner approves and records
+   qualification. The owner may use [disclosed delegated delivery](docs/managed-admission.md#delegated-delivery-of-owner-decisions)
+   for either approval family. Delivery does not grant permission to dispatch.
    A successful preflight does not authorize tagging; obtain tag approval
    separately before pushing `vX.Y.Z`.
 3. CI runs tests, builds once, and validates the wheel and sdist from the

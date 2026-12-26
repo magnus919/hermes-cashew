@@ -46,9 +46,13 @@ run does not rebuild or fall back to different files.
 
 The owner can revoke either a direct or a delegated qualification: post
 `CASHEW RELEASE QUALIFICATION REVOCATION v1` followed by one JSON object
-with only `approval_url` (the comment permalink). Keep the revocation visible
-and withdraw the original receipt by deleting or minimizing it. The workflow
-sees current comment state, not a permanent audit history: deleting the
+with only `approval_url` (the comment permalink). Keep the revocation
+comment visible, unedited and unminimized. Withdraw the original qualification
+receipt by deleting or minimizing it, not the revocation comment. An edited
+or minimized owner revocation that still begins with the marker blocks
+promotion even for another candidate: the validator checks revocations
+before selecting a candidate's qualification record. The workflow sees
+current comment state, not a permanent audit history: deleting the
 revocation or editing away its marker can hide it.
 The draft, managed run, comment, and ref reads are not atomic with one
 another or with the following writes.

@@ -77,13 +77,36 @@ disclosure. That is an operator check, not a new CI approval path.
    silence, or permission to dispatch does not count. Managed and package
    approvals require separate decisions; do not change the approved text,
    scope, or expiry after consent.
-2. Before posting anything, check that the existing CLI session identifies
-   the canonical repository owner, the canonical tracker and frozen
-   candidate still match, and the approved scopes, live expiry where
-   applicable, and source run/artifact where applicable are still valid.
-   Read all tracker comments and stop on any existing receipt or disclosure
-   for the same batch, conflicting authority, or inconclusive state.
-3. Post one plain-language disclosure on #272 first for each batch. Say
+2. Before posting anything, inventory all live tracker comments, not just
+   the current batch or candidate. Check for an existing disclosure for the
+   same batch and overlaps using the validators' scopes:
+   - Managed matches `operation`, `sha`, `hermes_sha`, and `fingerprint`;
+     expiry and the admission cutoff restrict validity, not scope. For
+     example, `tracking-seed` uses a fixed historical SHA and may produce the
+     same fingerprint under a different release candidate. An earlier live
+     approval can match that new run even though the earlier disclosure
+     names a different candidate. Do not reuse it as new consent or create
+     a second valid receipt for the same scope.
+   - Package qualification requires one record for the exact candidate,
+     not one per batch or artifact. An existing qualification record for
+     that candidate can block a new one even if the original is no longer
+     usable. Check package revocation markers across all candidates.
+
+   Stop on a prior overlapping record, an existing disclosure for the
+   same batch, conflicting authority, or an incomplete inventory. Reconcile
+   read-only and let the owner decide separately how to resolve the conflict.
+3. Immediately before **each** write, including the disclosure and every
+   receipt after disclosure/readback, refresh the tracker inventory. Confirm
+   the current CLI account is the canonical owner, the tracker and frozen
+   candidate match, the exact authorized scopes remain valid, expiry has not
+   passed, and the approved source run and artifact are still current and
+   available where applicable. The inventory must contain no unexpected
+   overlap, changed or revoked receipt, or duplicate disclosure. The only
+   existing posts expected from this batch are its successfully read-back
+   disclosure and receipts for earlier, distinct scopes. Do not repost any
+   of them. Preflight and posting are not atomic; do not run concurrent
+   delivery for the same scopes.
+4. Post one plain-language disclosure on #272 first for each batch. Say
    **“Delivered by Droid using the repository owner's authenticated GitHub
    session at the owner's explicit direction.”** Include the full candidate
    SHA and the exact scope: for Managed, the operations, source and stock
@@ -92,15 +115,16 @@ disclosure. That is an operator check, not a new CI approval path.
    Do not include chat text, private provenance links, or credentials. The
    disclosure is not an approval and must not begin with any approval or
    revocation marker. Do not put it inside or edit it into a v1 receipt.
-4. Read back the disclosure, then post each approved v1 body unchanged at
-   most once. Read each back from #272 before the next post. Verify the exact
-   body, canonical owner account, permalink, unedited and unminimized state,
-   timing, and absence of duplicate or revoked receipts. In the private
-   workstream audit, retain the scoped owner decision, the exact intended
-   bodies and the verified GitHub permalinks. Stop on an error, partial or
-   uncertain result, mismatch, duplicate, expiry or revocation. Reconcile
-   read-only and obtain new explicit authorization before any corrective
-   write. Do not automatically retry, edit, substitute, or accept comments.
+5. Read back the disclosure before posting the first receipt. Post each
+   approved v1 body unchanged at most once and read it back before the next
+   write. Verify the exact body, canonical owner account, permalink, unedited
+   and unminimized state, timing, and absence of duplicate or revoked
+   receipts. In the private workstream audit, retain the scoped owner
+   decision, exact intended bodies, and verified GitHub permalinks. Stop on
+   an error, partial or uncertain result, mismatch, duplicate, expiry or
+   revocation. Reconcile read-only and obtain new explicit authorization
+   before any corrective write. Do not automatically retry, edit, substitute,
+   or accept comments.
 
 Delivery does not authorize managed installation, a workflow dispatch,
 tagging, or publication. Verify the live records and obtain each separate

@@ -58,7 +58,7 @@ jobs:
       - name: Run opencode
         if: steps.trust.outputs.allowed == 'true'
         # anomalyco/opencode v1.18.29
-        uses: anomalyco/opencode/github@02a167e048d3bd7299225068d79e4fce5c830d67
+        uses: anomalyco/opencode/github@781a52dfe1eb556a08b02a989c8b2ef2ac5abb1c
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         with:

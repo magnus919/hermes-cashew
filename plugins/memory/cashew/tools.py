@@ -32,12 +32,16 @@ __all__ = [
     "build_error_envelope",
     "build_extract_success_envelope",
     "build_extract_error_envelope",
+    "parse_query_options",
 ]
 
 TOOL_NAME: str = "cashew_query"
 """Stable tool identifier. Referenced in the schema AND in both envelope builders;
 exporting as a module constant means cashew_extract can do the same
 without string duplication."""
+
+_MIN_QUERY_NODES = 1
+_MAX_QUERY_NODES = 20
 
 
 CASHEW_QUERY_SCHEMA: dict[str, Any] = {
@@ -58,8 +62,8 @@ CASHEW_QUERY_SCHEMA: dict[str, Any] = {
             "max_nodes": {
                 "type": "integer",
                 "description": "Maximum number of nodes to return (default: recall_k from config).",
-                "minimum": 1,
-                "maximum": 20,
+                "minimum": _MIN_QUERY_NODES,
+                "maximum": _MAX_QUERY_NODES,
             },
             "domain": {
                 "type": "string",
@@ -86,6 +90,35 @@ CASHEW_QUERY_SCHEMA: dict[str, Any] = {
     },
 }
 """OpenAI-format tool schema (parameters, not Anthropic's input_schema)."""
+
+
+def parse_query_options(
+    args: dict[str, Any], default_max_nodes: int
+) -> tuple[int, str | None, str | None, list[str] | None]:
+    max_nodes = args.get("max_nodes", default_max_nodes)
+    if "max_nodes" in args:
+        # Draft 7's integer type includes integral JSON numbers such as 2.0.
+        if (
+            isinstance(max_nodes, bool)
+            or not isinstance(max_nodes, (int, float))
+            or not _MIN_QUERY_NODES <= max_nodes <= _MAX_QUERY_NODES
+            or (isinstance(max_nodes, float) and not max_nodes.is_integer())
+        ):
+            raise ValueError("invalid max_nodes")
+        max_nodes = int(max_nodes)
+    domain = args.get("domain")
+    if "domain" in args and (not isinstance(domain, str) or not domain):
+        raise ValueError("invalid domain")
+    tag = args.get("tag")
+    if "tag" in args and (not isinstance(tag, str) or not tag):
+        raise ValueError("invalid tag")
+    exclude_tags = args.get("exclude_tags")
+    if "exclude_tags" in args and (
+        not isinstance(exclude_tags, list)
+        or not all(isinstance(item, str) for item in exclude_tags)
+    ):
+        raise ValueError("invalid exclude_tags")
+    return max_nodes, domain, tag, exclude_tags
 
 
 def build_success_envelope(query: str, context: str, node_count: int) -> str:

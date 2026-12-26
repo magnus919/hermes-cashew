@@ -44,8 +44,8 @@ tracing = [
     "sentry-sdk>=1.40,<3",
 ]
 
-[project.entry-points."hermes_agent.plugins"]
-cashew = "plugins.memory.cashew"
+[project.entry-points."hermes_agent.memory_providers"]
+cashew = "hermes_cashew"
 
 [project.urls]
 Homepage   = "https://github.com/magnus919/hermes-cashew"
@@ -57,9 +57,11 @@ Issues     = "https://github.com/magnus919/hermes-cashew/issues"
 allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
-# Intentional PEP 420 namespace package — do NOT add __init__.py at plugins/ or plugins/memory/.
-# Doing so would shadow Hermes's bundled memory providers when both are on sys.path.
-packages = ["plugins"]
+# Hermes owns the regular `plugins` package. Keep the directory-install
+# layout in source/sdist but give the installed wheel a non-shadowed name.
+only-include = ["plugins/memory/cashew"]
+sources = {"plugins/memory/cashew" = "hermes_cashew"}
+dev-mode-dirs = ["."]
 
 [tool.hatch.build.targets.sdist]
 # The upstream source fixture is immutable test evidence, not a release input.
@@ -123,7 +125,7 @@ disable_error_code = ["type-arg"]
 
 [tool.deptry]
 extend_exclude = ["tests", "__init__\\.py", "\\.venv"]
-known_first_party = ["plugins", "cashew_archive"]
+known_first_party = ["plugins", "cashew_archive", "hermes_host", "managed_evidence", "managed_scan"]
 package_module_name_map = { "opentelemetry-api" = "opentelemetry" }
 
 [tool.deptry.per_rule_ignores]

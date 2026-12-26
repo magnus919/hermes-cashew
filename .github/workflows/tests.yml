@@ -189,20 +189,19 @@ jobs:
               cd "$RUNNER_TEMP"
               "$WHEEL_SMOKE_VENV/bin/python" -c "
           from pathlib import Path
-          import plugins.memory.cashew
-          loaded = Path(plugins.memory.cashew.__file__).resolve()
+          from importlib.metadata import entry_points
+          import hermes_cashew
+          loaded = Path(hermes_cashew.__file__).resolve()
           assert '$GITHUB_WORKSPACE' not in str(loaded), loaded
+          eps = list(entry_points(group='hermes_agent.memory_providers', name='cashew'))
+          assert len(eps) == 1 and eps[0].value == 'hermes_cashew', eps
+          assert eps[0].load() is hermes_cashew and callable(hermes_cashew.register)
           print(f'wheel import: {loaded}')
           "
+              "$WHEEL_SMOKE_VENV/bin/python" -m hermes_cashew.cron_reconcile --help
+              "$WHEEL_SMOKE_VENV/bin/python" -m hermes_cashew.integrity --help
               "$WHEEL_SMOKE_VENV/bin/python" "$GITHUB_WORKSPACE/scripts/verify-cashew-baseline.py" --installed
             )
-            "$WHEEL_SMOKE_VENV/bin/python" -c "
-          import importlib.metadata as im
-          eps = list(im.entry_points(group='hermes_agent.plugins'))
-          names = {ep.name for ep in eps}
-          assert 'cashew' in names, f'missing cashew entry point; got {names}'
-          print('OK — entry point discoverable')
-          "
           } 2>&1 | tee wheel-smoke.log
 
       - name: CI-02 — install sdist and exercise flat cron registration outside checkout
@@ -218,8 +217,8 @@ jobs:
               cd "$RUNNER_TEMP"
               "$SDIST_SMOKE_VENV/bin/python" -c "
           from pathlib import Path
-          import plugins.memory.cashew
-          loaded = Path(plugins.memory.cashew.__file__).resolve()
+          import hermes_cashew
+          loaded = Path(hermes_cashew.__file__).resolve()
           assert '$GITHUB_WORKSPACE' not in str(loaded), loaded
           print(f'sdist import: {loaded}')
           "
@@ -247,8 +246,8 @@ jobs:
               cd "$RUNNER_TEMP"
               "$FLAT_SMOKE_VENV/bin/python" -c "
           import core.context
-          import plugins.memory.cashew as provider
-          from plugins.memory.cashew._vendor.core.context import ContextRetriever
+          import hermes_cashew as provider
+          from hermes_cashew._vendor.core.context import ContextRetriever
           assert provider.ContextRetriever is ContextRetriever
           assert provider.ContextRetriever is not core.context.ContextRetriever
           print('bundled engine remains authoritative with old Cashew imported')

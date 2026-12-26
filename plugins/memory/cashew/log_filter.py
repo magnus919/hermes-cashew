@@ -70,9 +70,12 @@ def _is_owned_source(record: logging.LogRecord) -> bool:
 
 def _is_adapter_source(record: logging.LogRecord) -> bool:
     try:
-        return record.name.startswith("plugins.memory.cashew") and Path(
-            record.pathname
-        ).resolve().is_relative_to(_PACKAGE_DIR)
+        adapter_logger = record.name == __package__ or record.name.startswith(
+            f"{__package__}."
+        )
+        return adapter_logger and Path(record.pathname).resolve().is_relative_to(
+            _PACKAGE_DIR
+        )
     except (OSError, ValueError):
         return False
 
@@ -245,7 +248,7 @@ def acquire_provider_scrub_filters() -> None:
         # ``core`` covers upstream named records; root covers upstream modules
         # that call ``logging.warning`` directly. Both are source-path scoped.
         for logger, source_scoped in (
-            (logging.getLogger("plugins.memory.cashew"), False),
+            (logging.getLogger(__package__), False),
             (logging.getLogger("core"), True),
             (logging.getLogger(), True),
         ):

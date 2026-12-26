@@ -79,6 +79,9 @@ def test_valid_args_pass_jsonschema_validation():
     jsonschema = pytest.importorskip("jsonschema")
     jsonschema.validate({"query": "hello"}, CASHEW_QUERY_SCHEMA["parameters"])
     jsonschema.validate(
+        {"query": "hello", "max_nodes": 2.0}, CASHEW_QUERY_SCHEMA["parameters"]
+    )
+    jsonschema.validate(
         {"query": "hello", "max_nodes": 5, "domain": "work", "tag": "project:x"},
         CASHEW_QUERY_SCHEMA["parameters"],
     )

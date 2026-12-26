@@ -107,7 +107,7 @@ def test_distribution_guard_accepts_clean_wheel_and_sdist(tmp_path: Path) -> Non
     ]
     with zipfile.ZipFile(wheel, "w") as archive:
         for name in required:
-            archive.writestr(name, "")
+            archive.writestr(name.replace("plugins/memory/cashew", "hermes_cashew"), "")
     sdist = tmp_path / "hermes_cashew-0.10.2.tar.gz"
     _write_sdist(sdist, required)
 
@@ -121,6 +121,7 @@ def test_distribution_guard_accepts_clean_wheel_and_sdist(tmp_path: Path) -> Non
         ("nested.db", "wheel", "forbidden paths"),
         ("graphify-out/report.md", "wheel", "forbidden paths"),
         ("tests/fixtures/cashew-pr137/core/integrity.py", "wheel", "forbidden paths"),
+        ("plugins/memory/cashew/__init__.py", "wheel", "source-only plugin layout"),
         ("plugins/memory/cashew/loop", "sdist-link", "symlink entries"),
     ],
 )
@@ -131,7 +132,7 @@ def test_distribution_guard_rejects_runtime_and_link_contamination(
     if writer == "wheel":
         artifact = tmp_path / "hermes_cashew-0.10.2-py3-none-any.whl"
         with zipfile.ZipFile(artifact, "w") as archive:
-            archive.writestr("plugins/memory/cashew/__init__.py", "")
+            archive.writestr("hermes_cashew/__init__.py", "")
             archive.writestr(name, "")
     else:
         artifact = tmp_path / "hermes_cashew-0.10.2.tar.gz"

@@ -23,7 +23,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.installed:
         distribution = importlib.metadata.distribution("hermes-cashew")
-        vendor = Path(distribution.locate_file("plugins/memory/cashew/_vendor"))
+        vendor = Path(distribution.locate_file("hermes_cashew/_vendor"))
     else:
         vendor = Path(__file__).resolve().parents[1] / "plugins/memory/cashew/_vendor"
     print(f"auditing bundled source: {vendor}")

@@ -14,6 +14,7 @@ public archive URL, revision, and SHA256 required before running this script.
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import csv
 import hashlib
@@ -63,6 +64,35 @@ def _parse_cron_result(stdout: str) -> dict[str, Any]:
     if payload.get("nodes_selected", 0) < 1:
         raise AssertionError(f"cron script selected no eligible nodes: {payload!r}")
     return payload
+
+
+def _legacy_cron_script(upgraded: str) -> str:
+    """Remove only the two activation guards from a generated test script."""
+    lines = upgraded.splitlines(keepends=True)
+    guards = []
+    for node in ast.walk(ast.parse(upgraded)):
+        match node:
+            case ast.If(
+                test=ast.UnaryOp(
+                    op=ast.Not(),
+                    operand=ast.Call(
+                        func=ast.Attribute(
+                            value=ast.Name(id="config_module"),
+                            attr="is_memory_provider_active",
+                        )
+                    ),
+                ),
+                orelse=[],
+            ):
+                guards.append(node)
+    if len(guards) != 2:
+        raise AssertionError(f"expected two activation guards, found {len(guards)}")
+    for guard in sorted(guards, key=lambda node: node.lineno, reverse=True):
+        del lines[guard.lineno - 1 : guard.end_lineno]
+    legacy = "".join(lines)
+    assert "is_memory_provider_active" not in legacy
+    compile(legacy, "<legacy Cashew cron fixture>", "exec")
+    return legacy
 
 
 def _git_revision(source: Path) -> str | None:
@@ -184,14 +214,14 @@ def _installed_wheel_package(repository: Path) -> Path:
         entry = next(
             (
                 item
-                for item in entry_points(group="hermes_agent.plugins")
+                for item in entry_points(group="hermes_agent.memory_providers")
                 if item.name == "cashew"
             ),
             None,
         )
-        if entry is None or entry.value != "plugins.memory.cashew":
+        if entry is None or entry.value != "hermes_cashew":
             _error("installed wheel has no cashew Hermes entry point")
-        package = Path(installed.locate_file("plugins/memory/cashew")).resolve()
+        package = Path(installed.locate_file("hermes_cashew")).resolve()
     except Exception as exc:
         _error(f"hermes-cashew wheel is not installed in this interpreter: {exc}")
     if not package.is_dir():
@@ -211,27 +241,26 @@ def _verify_wheel_package(package: Path, candidate: Path, record_text: str) -> N
     record_hashes = {
         Path(row[0]): row[1]
         for row in csv.reader(record_text.splitlines())
-        if len(row) == 3 and row[0].startswith("plugins/memory/cashew/") and row[1]
+        if len(row) == 3 and row[0].startswith("hermes_cashew/") and row[1]
     }
     candidate_files = {
-        Path("plugins/memory/cashew") / path.relative_to(candidate)
+        path.relative_to(candidate)
         for path in candidate.rglob("*")
         if path.is_file() and "__pycache__" not in path.parts
     }
     installed_files = {
-        Path("plugins/memory/cashew") / path.relative_to(package)
+        path.relative_to(package)
         for path in package.rglob("*")
         if path.is_file() and "__pycache__" not in path.parts
     }
     if candidate_files != installed_files:
         _error("installed wheel provider files do not match the candidate tree")
     for relative in sorted(candidate_files):
-        relative_package = relative.relative_to("plugins/memory/cashew")
-        candidate_path = candidate / relative_package
-        installed_path = package / relative_package
+        candidate_path = candidate / relative
+        installed_path = package / relative
         if candidate_path.read_bytes() != installed_path.read_bytes():
             _error(f"installed wheel differs from candidate source: {relative}")
-        encoded = record_hashes.get(relative)
+        encoded = record_hashes.get(Path("hermes_cashew") / relative)
         if not encoded or "=" not in encoded:
             _error(f"wheel RECORD hash missing or invalid: {relative}")
         algorithm, expected = encoded.split("=", 1)
@@ -616,7 +645,18 @@ def _exercise_real_host(mode: str, hermes_source: Path, plugin_source: Path) -> 
         assert len(jobs) == 1, jobs
         assert jobs[0].get("no_agent") is True
         script_path = home / "scripts" / "cashew-sleep-cycle.py"
+        assert jobs[0].get("script") == script_path.name
         assert script_path.is_file()
+        cron_reconcile_module = importlib.import_module(
+            f"{provider_module.__name__}.cron_reconcile"
+        )
+        implementation = provider_origin.parent
+        template = (implementation / "sleep_cron_script.py").read_text(encoding="utf-8")
+        marker = cron_reconcile_module.installation_marker(
+            home, implementation, provider._config
+        )
+        upgraded_script = script_path.read_text(encoding="utf-8")
+        assert upgraded_script == cron_reconcile_module.render_script(template, marker)
         cron_env = os.environ.copy()
         cron_env["PYTHONPATH"] = os.pathsep.join(
             (str(stubs.parent), str(import_root), str(hermes_source))
@@ -697,39 +737,25 @@ def _exercise_real_host(mode: str, hermes_source: Path, plugin_source: Path) -> 
         # Simulate a pre-upgrade generated script (lacking the activation check)
         # while Cashew is inactive, and verify BOTH the supported explicit
         # reconciliation path and automatic self-reconciliation on cron tick.
-        upgraded_script = script_path.read_text(encoding="utf-8")
-        assert "is_memory_provider_active" in upgraded_script
-        legacy_script = upgraded_script.replace(
-            "        if not config_module.is_memory_provider_active(hermes_home):\n"
-            "            print(json.dumps({}))\n"
-            "            return\n",
-            "",
-        ).replace(
-            "                if not config_module.is_memory_provider_active(hermes_home):\n"
-            '                    raise _CronAdmissionError("Cashew memory provider is inactive")\n',
-            "",
-        )
-        assert "is_memory_provider_active" not in legacy_script
+        assert script_path.read_text(encoding="utf-8") == upgraded_script
+        legacy_script = _legacy_cron_script(upgraded_script)
 
         (home / "config.yaml").write_text("memory:\n  provider: ''\n", encoding="utf-8")
         script_path.write_text(legacy_script, encoding="utf-8")
-        cron_reconcile_module = importlib.import_module(
-            f"{provider_module.__name__}.cron_reconcile"
-        )
         reconcile_result = cron_reconcile_module.reconcile_existing_sleep_cron(
-            home, implementation=provider_origin.parent
+            home, implementation=implementation
         )
         assert reconcile_result["status"] == "reconciled", reconcile_result
         assert reconcile_result["job_id"] == jobs[0]["id"], reconcile_result
         assert reconcile_result["script_updated"] is True, reconcile_result
-        assert "is_memory_provider_active" in script_path.read_text(encoding="utf-8")
+        assert script_path.read_text(encoding="utf-8") == upgraded_script
         assert json.loads(_run_via_no_agent_scheduler(jobs[0])) == {}
 
         # Even if a pre-upgrade script ticks before manual reconciliation on an
         # inactive profile, it must skip writes AND refresh the script in place.
         script_path.write_text(legacy_script, encoding="utf-8")
         assert json.loads(_run_via_no_agent_scheduler(jobs[0])) == {}
-        assert "is_memory_provider_active" in script_path.read_text(encoding="utf-8")
+        assert script_path.read_text(encoding="utf-8") == upgraded_script
         with sqlite3.connect(str(db_path)) as connection:
             assert (
                 connection.execute(

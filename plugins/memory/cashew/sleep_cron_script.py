@@ -12,10 +12,12 @@ reconcile the scheduled work.
 
 import hashlib
 import importlib
+import importlib.metadata
 import json
 import os
 import sqlite3
 import sys
+import sysconfig
 import types
 from pathlib import Path
 
@@ -57,6 +59,20 @@ def _find_hermes_home() -> Path:
     )
 
 
+def _installed_wheel_implementation() -> Path | None:
+    """Resolve wheel files using this interpreter's installed distribution."""
+    relative = "hermes_cashew/__init__.py"
+    try:
+        distribution = importlib.metadata.distribution("hermes-cashew")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    if not any(str(path) == relative for path in distribution.files or ()):
+        return None
+    package = Path(distribution.locate_file(relative)).resolve().parent
+    expected = Path(sysconfig.get_path("purelib")).resolve() / "hermes_cashew"
+    return package if package == expected else None
+
+
 def _load_profile_modules(hermes_home: Path):
     """Load cron dependencies from the installation that registered this script."""
     marker = _INSTALLATION_MARKER
@@ -69,6 +85,7 @@ def _load_profile_modules(hermes_home: Path):
     anchors = {
         "flat": "plugins/cashew",
         "development": "hermes-agent/plugins/memory/cashew",
+        "wheel": "hermes_cashew",
     }
     anchor = marker.get("anchor")
     expected = marker.get("implementation")
@@ -86,11 +103,16 @@ def _load_profile_modules(hermes_home: Path):
             "Cashew cron installation marker is malformed; reinitialize Cashew "
             "to refresh the generated script."
         )
-    anchor_path = hermes_home.joinpath(*anchors[kind].split("/"))
-    implementation = (
-        anchor_path / "plugins" / "memory" / "cashew" if kind == "flat" else anchor_path
-    )
-    if implementation.resolve() != Path(expected).resolve():
+    if kind == "wheel":
+        implementation = _installed_wheel_implementation()
+    else:
+        anchor_path = hermes_home.joinpath(*anchors[kind].split("/"))
+        implementation = (
+            anchor_path / "plugins" / "memory" / "cashew"
+            if kind == "flat"
+            else anchor_path
+        )
+    if implementation is None or implementation.resolve() != Path(expected).resolve():
         raise RuntimeError(
             "Cashew installation no longer matches this cron registration; "
             "reinitialize Cashew to refresh the generated script."
@@ -133,7 +155,7 @@ def _resolve_db_path(hermes_home: Path, db_path_value: str, config_module=None) 
     if config_module is None:
         # Retain the direct helper contract used by in-process callers. The
         # generated cron entry point always supplies the profile-pinned module.
-        from plugins.memory.cashew.config import resolve_db_path
+        from .config import resolve_db_path
 
         return str(resolve_db_path(hermes_home, db_path_value))
     return str(config_module.resolve_db_path(hermes_home, db_path_value))
@@ -186,7 +208,14 @@ def main() -> None:
         if not config.sleep_cycles or not config.sleep_schedule:
             print(json.dumps({}))
             return
-        if not config_module.is_memory_provider_active(hermes_home):
+        activation_options = (
+            {"expected_origin": Path(marker["implementation"])}
+            if marker.get("kind") == "wheel"
+            else {}
+        )
+        if not config_module.is_memory_provider_active(
+            hermes_home, **activation_options
+        ):
             print(json.dumps({}))
             return
         db_path = _resolve_db_path(hermes_home, config.cashew_db_path, config_module)
@@ -230,7 +259,9 @@ def main() -> None:
                 cache_exclusive=True,
                 deadline=1.5,
             ):
-                if not config_module.is_memory_provider_active(hermes_home):
+                if not config_module.is_memory_provider_active(
+                    hermes_home, **activation_options
+                ):
                     raise _CronAdmissionError("Cashew memory provider is inactive")
                 _runtime_epoch(db_path, config.embedding_model, dimension)
                 conn = sqlite3.connect(db_path)

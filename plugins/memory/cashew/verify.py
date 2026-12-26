@@ -4,7 +4,8 @@ Exercises the full CashewMemoryProvider lifecycle against a temporary profile so
 end users can verify their install is working without any external infrastructure.
 
 Usage:
-    python -m plugins.memory.cashew.verify
+    python -m hermes_cashew.verify  # installed wheel
+    python -m plugins.memory.cashew.verify  # source tree
 
 Exit codes:
     0  — all checks passed
@@ -92,11 +93,11 @@ def main() -> int:  # noqa: C901 - verifier keeps its user-facing failure prefix
     tmp_dir = tempfile.mkdtemp(prefix="cashew-verify-")
     hermes_home = pathlib.Path(tmp_dir)
     try:
-        from plugins.memory.cashew import CashewMemoryProvider
+        from . import CashewMemoryProvider
 
         provider = CashewMemoryProvider()
 
-        from plugins.memory.cashew.config import save_config
+        from .config import save_config
 
         save_config(
             {

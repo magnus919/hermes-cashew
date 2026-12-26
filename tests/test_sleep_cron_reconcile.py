@@ -13,6 +13,7 @@ import pytest
 
 import plugins.memory.cashew as provider_module
 from plugins.memory.cashew import CashewMemoryProvider
+from plugins.memory.cashew.admission import OperationAdmissionError
 from plugins.memory.cashew.config import CashewConfig
 from plugins.memory.cashew.cron_reconcile import (
     CRON_JOB_NAME,
@@ -161,18 +162,25 @@ def _graph_identity(provider: CashewMemoryProvider):
         )
 
 
-@pytest.mark.parametrize("invalid_identity", [False, True])
+@pytest.mark.parametrize("failure", ["contention", "identity", "admission-error"])
+@pytest.mark.parametrize(
+    "sqlite_version,cache_disabled",
+    [((3, 47, 1), True), ((3, 51, 3), False)],
+    ids=["cache-disabled", "cache-enabled"],
+)
 def test_later_session_preserves_peer_cron_only_when_bootstrap_is_contended(
-    tmp_path, monkeypatch, invalid_identity
+    tmp_path, monkeypatch, failure, sqlite_version, cache_disabled
 ):
     job = _owned_job(tmp_path, "original", "every 12h")
     removed, created, _updated, _stores = _install_fake_cron(monkeypatch, [job])
     monkeypatch.setattr(provider_module, "_HAS_HERMES_CRON", True)
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", sqlite_version)
     first = _provider(tmp_path)
     second = CashewMemoryProvider()
     try:
         first.initialize("first", hermes_home=str(tmp_path))
         assert first._embedding_identity_ready
+        assert first._cache_writes_disabled is cache_disabled
         assert first._sleep_cron_job_id == "original"
         worker = first._embedding_supervisor
         process = worker._process
@@ -187,11 +195,35 @@ def test_later_session_preserves_peer_cron_only_when_bootstrap_is_contended(
             )
             conn.commit()
 
-        if invalid_identity:
-            with closing(sqlite3.connect(first._embedding_cache_path)) as conn:
-                conn.execute("UPDATE hermes_cashew_cache_meta SET embedding_dim = 1")
+        if failure == "identity":
+            migrations = []
+
+            def fail_migration(path, **_kwargs):
+                migrations.append(Path(path))
+                raise RuntimeError("synthetic migration failure")
+
+            monkeypatch.setattr(
+                "plugins.memory.cashew._vendor.scripts.migrate_embeddings.migrate_embeddings",
+                fail_migration,
+            )
+            with closing(sqlite3.connect(first._db_path)) as conn:
+                updated_identity = conn.execute(
+                    "UPDATE hermes_provider_meta SET value = '1' WHERE key = 'embedding_dim'"
+                )
+                assert updated_identity.rowcount == 1
                 conn.commit()
             second.initialize("second", hermes_home=str(tmp_path))
+            assert migrations == [first._db_path]
+        elif failure == "admission-error":
+
+            def reject_admission(**_kwargs):
+                raise OperationAdmissionError(
+                    "synthetic non-contention admission error"
+                )
+
+            with monkeypatch.context() as patch:
+                patch.setattr(provider_module, "admit_operation", reject_admission)
+                second.initialize("second", hermes_home=str(tmp_path))
         else:
             admit = provider_module.admit_operation
 
@@ -213,9 +245,9 @@ def test_later_session_preserves_peer_cron_only_when_bootstrap_is_contended(
         assert second._sleep_cron_job_id is None
         second.sync_turn("must not write", "must not write")
         assert second._sync_queue.empty()
-        assert removed == (["original"] if invalid_identity else [])
+        assert removed == ([] if failure == "contention" else ["original"])
         assert not created
-        if not invalid_identity:
+        if failure == "contention":
             second.shutdown()
             second.initialize("retry", hermes_home=str(tmp_path))
             assert (

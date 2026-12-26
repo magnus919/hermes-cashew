@@ -114,6 +114,10 @@ def _check_shutdown(shutdown, target, peers) -> None:
 
 
 def _probe(root: Path, host: Path) -> None:
+    checkout_integration = Path(__file__).resolve().parent
+    assert sys.flags.safe_path
+    assert checkout_integration not in {Path(entry).resolve() for entry in sys.path}
+
     from agent.memory_manager import MemoryManager
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
@@ -175,12 +179,21 @@ def _probe(root: Path, host: Path) -> None:
             initialize(profile, session, handle)
         assert len({id(provider) for _, provider, _ in handles}) == 3
         sources = [
-            Path(inspect.getfile(type(provider)))
-            .resolve()
-            .is_relative_to(home / "plugins" / "cashew")
+            Path(inspect.getfile(type(provider))).resolve()
+            == home
+            / "plugins"
+            / "cashew"
+            / "plugins"
+            / "memory"
+            / "cashew"
+            / "__init__.py"
             for home, provider, _ in handles
         ]
-        print(f"SOURCE own_install={dict(zip(sessions, sources))}", flush=True)
+        print(
+            f"SOURCE checkout_integration_on_sys_path=False "
+            f"own_archive={dict(zip(sessions, sources))}",
+            flush=True,
+        )
         assert all(sources), sources
         for _, provider, _ in handles:
             assert ready(provider), provider.health_status()
@@ -331,6 +344,7 @@ def main() -> None:
         subprocess.run(
             [
                 sys.executable,
+                "-P",
                 str(Path(__file__).resolve()),
                 "--hermes-source",
                 str(host),

@@ -90,6 +90,7 @@ The module split makes that ownership concrete:
 
 | Module | Owner and reason |
 | --- | --- |
+| [`storage.py`](../plugins/memory/cashew/storage.py) | Hermes profile journal policy, stored graph and cache identity, backup-backed embedding migration, and legacy vec compatibility. The provider acquires the exclusive graph-before-cache admission through persisted identity publication, then decides runtime readiness and starts workers. Cashew owns the engine schema and re-embedding algorithms. |
 | [`sleep_adapter.py`](../plugins/memory/cashew/sleep_adapter.py) | Hermes coordination: profile admission, maintenance lease, journal policy, and embedding-worker handoff around upstream `core.sleep`. |
 | [`embedding_compat.py`](../plugins/memory/cashew/embedding_compat.py) | Pinned compatibility boundary: generation-scoped service/cache facades and the explicit upstream singleton assignments listed below. |
 | [`config.py`](../plugins/memory/cashew/config.py) and [`tools.py`](../plugins/memory/cashew/tools.py) | Hermes configuration, auxiliary-role resolution, and tool envelopes. |
@@ -100,9 +101,9 @@ The module split makes that ownership concrete:
 A repository-wide census of private upstream attribute access and private
 imports found the following retained seams. `embedding_compat.py` exports
 `UPSTREAM_COMPATIBILITY_SHIMS`, covering
-`core.config.config.embedding_model`,
+`core.config.get_embedding_model`,
 `core.embedding_service._default_service`, and
-`core.embedding_service._KNOWN_DIMS[model]`. The pre-compress hook also calls
+`core.embedding_service._KNOWN_DIMS`. The pre-compress hook also calls
 `core.session._create_node` and `core.session._set_node_tags` because the pinned
 source has no public write-and-tag API. The matrix below links their provenance,
 regression coverage, and retirement conditions.
@@ -138,20 +139,20 @@ constructor accepts all four injected dependencies. That covers encoding and
 the cache, but does not make ordinary graph operations take an explicit
 service. The provider starts the child, verifies its response and opens the
 profile cache before calling `publish_embedding_binding()`. Failed child or
-cache startup and rejected owners publish nothing. Graph bootstrap then uses
-the binding under the profile lease to verify or migrate durable identity
-before the provider can serve requests. A captured closed service remains closed:
-resetting the default to `None` would let upstream construct its normal
-in-process fallback. Stale admission after rebinding, including with the
-cache disabled by SQLite policy, is a separate isolation gate in
-[#274](https://github.com/magnus919/hermes-cashew/issues/274), not a guarantee
-of this single-owner binding.
+cache startup and rejected owners publish nothing. The adapter installs a
+stable router in each bundled runtime, not a last-started-session singleton.
+Graph bootstrap and ordinary graph operations use the service identified by
+the current graph/cache admission token. The token must match the worker
+generation, model, dimension, and cache identity. Closed or stale tokens
+cannot reach another session's worker even when both use the same model and
+SQLite policy has disabled the cache. Resetting the singleton to `None` on
+shutdown would let upstream construct its normal in-process fallback.
 
 | Retained write | Readers in the bundled engine | Remove only when |
 | --- | --- | --- |
-| `config.embedding_model` | `get_embedding_model()` feeds model calibration (`model_profiles.get_active_profile`, including session link/think thresholds and sleep defaults), and `embedding_service._resolve_default_model()` feeds the vector dimension and migration helpers. | Those consumers use the owning operation's explicit model, with retrieval, write/think and migration tests against the exact pin. |
+| `config.get_embedding_model` | The adapter routes the accessor rather than mutating `config.embedding_model`. The accessor feeds model calibration (`model_profiles.get_active_profile`, including session link/think thresholds and sleep defaults), and `embedding_service._resolve_default_model()` feeds the vector dimension and migration helpers. | Those consumers use the owning operation's explicit model, with retrieval, write/think and migration tests against the exact pin. |
 | `embedding_service._default_service` | The convenience `embed` and `embed_np` wrappers, `embeddings.embed_nodes` and `expected_embedding_dim`, and `permanence._expected_embedding_dim` read it. Retrieval and session writes ultimately go through these helpers. | The engine accepts the profile-owned service or vectors on every route, including cache hits, child failure, and stale descendants after closing. |
-| `embedding_service._KNOWN_DIMS[model]` | `resolve_embedding_dim` reads the map for `embeddings._current_embedding_dim` (vec schema and mismatch checks) and `scripts.migrate_embeddings` (detection and rebuilding). An unknown model falls through to a local model probe without this write. | The engine takes the negotiated dimension explicitly for all those paths and does not probe a model in the Hermes process. |
+| `embedding_service._KNOWN_DIMS` | `resolve_embedding_dim` reads the map for `embeddings._current_embedding_dim` (vec schema and mismatch checks) and `scripts.migrate_embeddings` (detection and rebuilding). The router returns the admitted child's negotiated dimension; without it an unknown model falls through to a local model probe. | The engine takes the negotiated dimension explicitly for all those paths and does not probe a model in the Hermes process. |
 
 The Hermes sleep adapter passes its embedding client, model and dimension
 explicitly. The pinned upstream sleep module still reads the active model
@@ -178,6 +179,30 @@ not mutate the database; the separate repair action is opt-in, backup-backed,
 and delegates to upstream only after explicit confirmation.
 Rows below are updated where that changes their status; historical evidence
 references are unchanged.
+
+The current [profile storage boundary](../plugins/memory/cashew/storage.py)
+retains Hermes' migration safeguards. A present model or dimension match
+does not prove a legacy index is usable: check exact ordinary float32 lengths
+and compare active ordinary and vec rows by ID and bytes when sqlite-vec is
+loadable. If the original node text can authorize re-embedding, prefer the
+pinned engine's migration under the exclusive graph/cache admission. Otherwise
+keep the original rows and expose keyword-only recall, including when the only
+surviving vector is an indexed row with no usable source. Already-decayed
+nodes are not candidates for re-embedding. The rebuild keeps their graph and
+decay audit history, while a unique SQLite snapshot of committed pages retains
+their original vectors and any committed WAL data. The latest pinned GC audit
+can explain a canonical vec row left behind after hard GC, but an unowned
+canonical row is otherwise ambiguous. A rowid-only index may be rebuilt only
+when all its vectors have byte-identical copies in the ordinary store. Failed
+postconditions restore the verified snapshot.
+
+The [storage parity tests](../tests/test_storage_migration_parity.py) cover
+malformed ordinary blobs, stale and legacy vec rows, unavailable source text,
+pinned decay history, restart idempotency, and repeated backup creation.
+The managed Hermes [migration probe](../integration/storage_migration_scenarios.py)
+seeds a separate synthetic graph under the previous release, then tests the
+installed candidate on disposable copies. It checks the actual restored custom
+graph read-only, independently of the candidate's profile and default graph.
 
 | Surface and evidence in `b14d7b0` | Original symptom / current responsibility | Upstream replacement and status | Decision, retirement prerequisite, and required regression |
 | --- | --- | --- | --- |

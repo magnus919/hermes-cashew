@@ -10,15 +10,17 @@ import json
 import logging
 import pathlib
 import queue
-import re
 import sqlite3
 import threading
 import time
 from typing import Any, Callable, Dict, List
 
 from . import embedding_compat as _embedding_compat
+from . import storage
 from .admission import (
+    OperationAdmission,
     OperationAdmissionError,
+    OperationAdmissionTimeoutError,
     admit_operation,
     current_admission,
 )
@@ -42,14 +44,8 @@ from .health import OutcomeLedger, safe_error_class
 from .locking import (
     MaintenanceLockAcquisitionError,
     SQLiteWALUnsupportedError,
-    bootstrap_sqlite_journal,
-    guard_sqlite_journal,
     lock_path_for_db,
-    open_readonly_verified,
-    sqlite_journal_report,
-    sqlite_wal_reset_vulnerable,
     try_maintenance_lock,
-    verify_readonly_profile,
 )
 from .log_filter import acquire_provider_scrub_filters, release_provider_scrub_filters
 from .metrics import _METRICS
@@ -288,14 +284,9 @@ def _bind_upstream_embedding(
     *,
     cache_path: pathlib.Path | None = None,
     cache_disabled: bool = False,
+    owner_key: object = None,
 ) -> EmbeddingSupervisor | None:
-    """Bind one active profile to the owned child embedding service.
-
-    This deliberately publishes the three pinned upstream compatibility shims
-    only after the supervisor owns the process boundary, completes its child
-    handshake, and opens the profile-scoped cache.  A rejected profile therefore
-    cannot alter the active profile's upstream globals.
-    """
+    """Prepare a generation-bound service under the supplied owner scope."""
     try:
         from ._vendor.core import config, embedding_service  # noqa: F401
     except ImportError:
@@ -315,6 +306,7 @@ def _bind_upstream_embedding(
         device=selected_device,
         dimension=expected_dim,
         cache_dir=cache_path.parent / "model-cache",
+        owner_key=owner_key,
     )
     try:
         # Starting every model, including known ones, is intentional: the child
@@ -340,14 +332,15 @@ def _bind_upstream_embedding(
                 cache_exclusive=True,
                 deadline=1.5,
             ):
-                _persist_cache_identity(cache_path, model=model_name, embedding_dim=dim)
+                storage.persist_cache_identity(
+                    cache_path, model=model_name, embedding_dim=dim
+                )
         _embedding_compat.publish_embedding_binding(
             supervisor=supervisor,
             raw_cache=raw_cache,
             cache_path=cache_path,
             model=model_name,
             dimension=dim,
-            expected_dimension=expected_dim,
         )
     except Exception:
         supervisor.close()
@@ -359,122 +352,6 @@ def _bind_upstream_embedding(
         selected_device,
     )
     return supervisor
-
-
-def _sqlite_profile_policy(
-    db_path: pathlib.Path,
-) -> tuple[bool, bool, str | None]:
-    """Return ``(read_only, cache_disabled, reason)`` before any Cashew writes."""
-    affected = sqlite_wal_reset_vulnerable(sqlite3.sqlite_version_info)
-    if not affected:
-        return False, False, None
-    if not db_path.exists():
-        return False, True, "wal_runtime_unsupported_fresh_cache"
-    try:
-        conn, mode = open_readonly_verified(db_path)
-        try:
-            if mode == "wal":
-                verify_readonly_profile(conn)
-                return True, True, "wal_runtime_unsupported"
-        finally:
-            conn.close()
-    except Exception as exc:
-        # A profile that cannot be inspected safely is not a readable keyword
-        # fallback.  Keep it unavailable rather than serving an identity we
-        # could not prove against the affected WAL runtime.
-        raise SQLiteWALUnsupportedError(
-            "read-only WAL profile verification failed"
-        ) from exc
-    return False, True, "wal_runtime_unsupported_fresh_cache"
-
-
-def _bootstrap_sqlite_profile(
-    db_path: pathlib.Path,
-    cache_path: pathlib.Path,
-    *,
-    cache_disabled: bool,
-    model: str | None = None,
-    embedding_dim: int | None = None,
-) -> None:
-    """Apply journal policy under one exclusive graph then cache bootstrap."""
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    with admit_operation(graph_path=db_path, exclusive=True, deadline=5.0):
-        conn = sqlite3.connect(str(db_path))
-        try:
-            if sqlite_wal_reset_vulnerable(sqlite3.sqlite_version_info):
-                guard_sqlite_journal(conn)
-            else:
-                bootstrap_sqlite_journal(conn)
-        finally:
-            conn.close()
-    if not cache_disabled:
-        with admit_operation(cache_path=cache_path, exclusive=True, deadline=5.0):
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_conn = sqlite3.connect(str(cache_path))
-            try:
-                if sqlite_wal_reset_vulnerable(sqlite3.sqlite_version_info):
-                    guard_sqlite_journal(cache_conn)
-                else:
-                    bootstrap_sqlite_journal(cache_conn)
-                cache_conn.execute(
-                    "CREATE TABLE IF NOT EXISTS hermes_cashew_cache_meta "
-                    "(model TEXT PRIMARY KEY, embedding_dim INTEGER NOT NULL)"
-                )
-                if model and embedding_dim and embedding_dim > 0:
-                    prior = cache_conn.execute(
-                        "SELECT embedding_dim FROM hermes_cashew_cache_meta WHERE model=?",
-                        (model,),
-                    ).fetchone()
-                    if prior is not None and int(prior[0]) != embedding_dim:
-                        raise OperationAdmissionError(
-                            "embedding cache model dimension metadata mismatch"
-                        )
-                    cache_conn.execute(
-                        "INSERT OR IGNORE INTO hermes_cashew_cache_meta "
-                        "(model, embedding_dim) VALUES (?, ?)",
-                        (model, embedding_dim),
-                    )
-                    cache_conn.commit()
-            finally:
-                cache_conn.close()
-
-
-def _persist_cache_identity(
-    cache_path: pathlib.Path | None,
-    *,
-    model: str | None,
-    embedding_dim: int | None,
-) -> None:
-    """Persist a child-discovered cache dimension before publication.
-
-    The caller owns the continuous graph-to-cache exclusive admission.  This
-    helper deliberately performs no lock acquisition of its own, so publishing
-    an unknown-model handshake cannot race a cache put or another initializer.
-    """
-    if cache_path is None or not model or embedding_dim is None or embedding_dim <= 0:
-        raise OperationAdmissionError("embedding cache identity is unavailable")
-    conn = sqlite3.connect(str(cache_path))
-    try:
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS hermes_cashew_cache_meta "
-            "(model TEXT PRIMARY KEY, embedding_dim INTEGER NOT NULL)"
-        )
-        prior = conn.execute(
-            "SELECT embedding_dim FROM hermes_cashew_cache_meta WHERE model=?",
-            (model,),
-        ).fetchone()
-        if prior is not None and int(prior[0]) != embedding_dim:
-            raise OperationAdmissionError(
-                "embedding cache model dimension metadata mismatch"
-            )
-        conn.execute(
-            "INSERT OR IGNORE INTO hermes_cashew_cache_meta "
-            "(model, embedding_dim) VALUES (?, ?)",
-            (model, embedding_dim),
-        )
-        conn.commit()
-    finally:
-        conn.close()
 
 
 # Import-time model construction is intentionally avoided. The provider binds
@@ -588,6 +465,7 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
         # may still use upstream BFS when that optional extension is absent.
         self._embedding_identity_ready = False
         self._embedding_supervisor: EmbeddingSupervisor | None = None
+        self._embedding_owner_key = object()
         # Optional diagnostics are explicitly enabled and owned by this
         # provider generation. It is closed only after accepted workers drain.
         self._sentry_telemetry: SentryTelemetry | None = None
@@ -845,7 +723,8 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                     self._read_only_mode,
                     self._cache_writes_disabled,
                     self._sqlite_policy_reason,
-                ) = _sqlite_profile_policy(self._db_path)
+                ) = storage.sqlite_profile_policy(self._db_path)
+                journal_bootstrap_contended = False
                 if self._read_only_mode:
                     # Existing WAL on an affected runtime is never opened by
                     # Cashew's write-capable upstream APIs. Keyword recall
@@ -857,7 +736,7 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                     self._model_fn = self._build_model_fn()
                 else:
                     try:
-                        _bootstrap_sqlite_profile(
+                        storage.bootstrap_sqlite_profile(
                             self._db_path,
                             self._embedding_cache_path,
                             cache_disabled=self._cache_writes_disabled,
@@ -866,7 +745,13 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                                 self._config.embedding_model
                             ),
                         )
-                    except (MaintenanceLockAcquisitionError, OperationAdmissionError):
+                    except (
+                        MaintenanceLockAcquisitionError,
+                        OperationAdmissionError,
+                    ) as exc:
+                        journal_bootstrap_contended = isinstance(
+                            exc, OperationAdmissionTimeoutError
+                        )
                         self._sqlite_bootstrap_failed = True
                         self._cache_writes_disabled = True
                         self._sqlite_policy_reason = "journal_bootstrap_unavailable"
@@ -879,6 +764,7 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                         self._config.embedding_device,
                         cache_path=self._embedding_cache_path,
                         cache_disabled=self._cache_writes_disabled,
+                        owner_key=self._embedding_owner_key,
                     )
                     self._embedding_generation = getattr(
                         self._embedding_supervisor, "generation", None
@@ -888,7 +774,11 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                             "embedding identity %s; unable to acquire %s; using keyword-only recall",
                             (
                                 "could not be verified"
-                                if self._embedding_migration_required(self._db_path)
+                                if storage.embedding_migration_required(
+                                    self._db_path,
+                                    self._config.embedding_model,
+                                    self._active_embedding_dimension(),
+                                )
                                 else "inspection deferred"
                             ),
                             lock_path_for_db(self._db_path),
@@ -901,64 +791,40 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                         "bundled Cashew engine or runtime dependency missing"
                     )
                 self._db_path.parent.mkdir(parents=True, exist_ok=True)
-                # Keep the wrapper-owned sqlite-vec migration behind the same
-                # backup boundary as upstream's destructive re-embedding.  In
-                # particular, an old vec table must not be dropped before a
-                # failed embedding repair has a chance to restore it.
                 if self._read_only_mode or self._sqlite_bootstrap_failed:
                     identity_ready = False
                 else:
-                    # Keep one exclusive graph->cache admission from schema
-                    # bootstrap through claim recovery, migration, vec
-                    # finalization, and identity publication. This prevents a
-                    # second process from observing a half-published profile.
+                    identity = self._profile_identity(self._config.embedding_model)
+                    cache_path = (
+                        None
+                        if self._cache_writes_disabled
+                        else self._embedding_cache_path
+                    )
+                    # Hold graph then cache through the persisted identity publication.
                     with admit_operation(
                         graph_path=self._db_path,
-                        cache_path=(
-                            None
-                            if self._cache_writes_disabled
-                            else self._embedding_cache_path
-                        ),
-                        model=self._config.embedding_model,
-                        embedding_dim=self._active_embedding_dimension(),
-                        vec_dim=self._active_embedding_dimension(),
-                        epoch=self._runtime_epoch,
-                        supervisor=self._embedding_supervisor,
-                        embedding_generation=self._embedding_generation,
+                        cache_path=cache_path,
+                        model=identity.model,
+                        embedding_dim=identity.dimension,
+                        vec_dim=identity.dimension,
+                        epoch=identity.epoch,
+                        supervisor=identity.supervisor,
+                        embedding_generation=identity.embedding_generation,
                         exclusive=True,
                         cache_exclusive=True,
                         deadline=5.0,
                     ) as bootstrap_admission:
-                        self._ensure_db_schema(self._db_path)
-                        self._recover_think_claim(self._db_path)
-                        identity_ready = self._repair_embedding_dimension_locked(
-                            self._db_path
+                        result = storage.initialize_profile_storage(
+                            self._db_path, cache_path, identity, bootstrap_admission
                         )
+                        identity_ready = result.identity_ready
                         if identity_ready:
-                            self._finalize_vec_schema(self._db_path)
-                            self._validate_runtime_identity(
-                                bootstrap_admission, allow_metadata_mismatch=True
-                            )
-                            if not self._cache_writes_disabled:
-                                _persist_cache_identity(
-                                    self._embedding_cache_path,
-                                    model=self._config.embedding_model,
-                                    embedding_dim=self._active_embedding_dimension(),
-                                )
-                            self._write_runtime_identity(self._db_path)
+                            self._vector_available = result.vector_available
+                            self._runtime_epoch = result.epoch
                 try:
-                    if self._read_only_mode:
-                        conn, _mode = open_readonly_verified(self._db_path)
-                        try:
-                            self._sqlite_report = verify_readonly_profile(conn)
-                            self._sqlite_report["journal_mode"] = _mode
-                            self._sqlite_report["sqlite_version"] = (
-                                sqlite3.sqlite_version
-                            )
-                        finally:
-                            conn.close()
-                    else:
-                        self._sqlite_report = sqlite_journal_report(self._db_path)
+                    self._sqlite_report = storage.sqlite_profile_report(
+                        self._db_path, read_only=self._read_only_mode
+                    )
                 except Exception:
                     self._sqlite_report = None
                 with self._sync_state_lock:
@@ -973,7 +839,10 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                     # mutation and embedding-backed retrieval are fail-closed
                     # until a later successful initialize.
                     self._vector_available = False
-                    self._suspend_sleep_cron()
+                    # Lease contention does not invalidate a healthy peer's
+                    # profile-owned job. The job verifies identity on execution.
+                    if not journal_bootstrap_contended:
+                        self._suspend_sleep_cron()
                     self._close_embedding_runtime(self._embedding_supervisor)
                 if not self._read_only_mode:
                     self._retriever = ContextRetriever(db_path=str(self._db_path))
@@ -1494,65 +1363,6 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
             }:
                 self._set_health_locked("degraded", "backend_error", error=error)
 
-    def _ensure_db_schema(self, db_path: pathlib.Path) -> None:
-        """Create or migrate Cashew schema tables.
-
-        Delegates to cashew-brain's core.db.ensure_schema() which handles
-        upstream table creation (thought_nodes, derivation_edges, embeddings,
-        hotspots, metrics), column migrations, index creation, and schema
-        version stamping (PRAGMA user_version = 3). Then applies hermes-specific
-        extensions (provider metadata).  The sqlite-vec schema is finalized
-        only after the backup-backed embedding repair has succeeded.
-        """
-        from ._vendor.core.db import ensure_schema
-
-        with admit_operation(
-            graph_path=db_path,
-            cache_path=None
-            if self._cache_writes_disabled
-            else self._embedding_cache_path,
-            model=self._config.embedding_model if self._config else None,
-            embedding_dim=self._active_embedding_dimension(),
-            vec_dim=self._active_embedding_dimension(),
-            epoch=self._runtime_epoch,
-            supervisor=self._embedding_supervisor,
-            embedding_generation=self._embedding_generation,
-            exclusive=True,
-            cache_exclusive=True,
-            deadline=5.0,
-        ):
-            ensure_schema(str(db_path))
-
-        with self._operation_admission(exclusive=True):
-            conn = sqlite3.connect(str(db_path))
-            try:
-                # Hermes provider metadata store (persistent counters, flags).
-                conn.execute("""
-                    CREATE TABLE IF NOT EXISTS hermes_provider_meta (
-                        key TEXT PRIMARY KEY,
-                        value TEXT NOT NULL
-                    )
-                """)
-                conn.commit()
-            finally:
-                conn.close()
-
-    @staticmethod
-    def _runtime_metadata(db_path: pathlib.Path) -> dict[str, str]:
-        """Read provider identity, tolerating pre-extension databases."""
-        conn = sqlite3.connect(str(db_path))
-        try:
-            try:
-                return dict(
-                    conn.execute(
-                        "SELECT key, value FROM hermes_provider_meta"
-                    ).fetchall()
-                )
-            except sqlite3.OperationalError:
-                return {}
-        finally:
-            conn.close()
-
     def _connect_graph(self, db_path: pathlib.Path | str) -> sqlite3.Connection:
         """Open the graph read-only when affected WAL policy requires it."""
         path = pathlib.Path(db_path).resolve(strict=False)
@@ -1569,229 +1379,6 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
             return conn
         return sqlite3.connect(str(path))
 
-    def _write_runtime_identity(self, db_path: pathlib.Path) -> None:
-        """Publish identity atomically, preserving an unchanged maintenance epoch."""
-        if self._config is None:
-            return
-        dim = self._active_embedding_dimension()
-        if dim is None:
-            raise OperationAdmissionError("embedding dimension is unavailable")
-        vec_dim = self._embedding_dimensions(db_path)[1]
-        values = {
-            "embedding_model": self._config.embedding_model,
-            "embedding_dim": str(dim),
-            "vec_dim": str(vec_dim if vec_dim is not None else dim),
-        }
-        conn = sqlite3.connect(str(db_path))
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            previous = dict(
-                conn.execute(
-                    "SELECT key, value FROM hermes_provider_meta WHERE key IN "
-                    "('embedding_model','embedding_dim','vec_dim','maintenance_epoch')"
-                ).fetchall()
-            )
-            try:
-                old_epoch = int(previous.get("maintenance_epoch", "0"))
-            except ValueError:
-                old_epoch = 0
-            # A partial or malformed previous record is not a stable identity.
-            # Only an exact complete match may retain the maintenance epoch.
-            identity_changed = any(
-                previous.get(key) != value for key, value in values.items()
-            )
-            # The first publication and a maintenance identity transition fence
-            # prior owners. A same-identity concurrent provider keeps its epoch.
-            epoch = old_epoch + 1 if not previous or identity_changed else old_epoch
-            values["maintenance_epoch"] = str(epoch)
-            conn.executemany(
-                "INSERT OR REPLACE INTO hermes_provider_meta (key, value) VALUES (?, ?)",
-                values.items(),
-            )
-            conn.commit()
-            self._runtime_epoch = epoch
-        except BaseException:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
-
-    def _recover_think_claim(self, db_path: pathlib.Path) -> None:
-        """Mark a previous process's unfinished claim uncertain on startup."""
-        conn = sqlite3.connect(str(db_path))
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT value FROM hermes_provider_meta WHERE key='think_claim_state'"
-            ).fetchone()
-            if row is not None and row[0] == "in_flight":
-                conn.execute(
-                    "UPDATE hermes_provider_meta SET value='uncertain' "
-                    "WHERE key='think_claim_state'"
-                )
-            conn.commit()
-        except sqlite3.OperationalError:
-            conn.rollback()
-        finally:
-            conn.close()
-
-    def _validate_runtime_identity(
-        self, admission: Any | None = None, *, allow_metadata_mismatch: bool = False
-    ) -> None:
-        """Reject stale graph/cache work immediately before opaque calls."""
-        token = admission or current_admission()
-        if token is None or self._db_path is None or self._config is None:
-            raise OperationAdmissionError("operation has no active identity")
-        if token.graph_path != pathlib.Path(self._db_path).resolve(strict=False):
-            raise OperationAdmissionError("graph admission path mismatch")
-        if token.model != self._config.embedding_model:
-            raise OperationAdmissionError("graph admission model mismatch")
-        expected_dim = token.embedding_dim
-        if self._embedding_supervisor is not None:
-            expected_dim = self._active_embedding_dimension()
-            if expected_dim is None or token.embedding_dim not in (None, expected_dim):
-                raise OperationAdmissionError("graph admission dimension mismatch")
-            if token.supervisor is not self._embedding_supervisor:
-                raise OperationAdmissionError(
-                    "embedding supervisor generation mismatch"
-                )
-        if self._runtime_epoch is not None and token.epoch not in (
-            None,
-            self._runtime_epoch,
-        ):
-            raise OperationAdmissionError("maintenance epoch mismatch")
-        metadata = self._runtime_metadata(self._db_path)
-        if not allow_metadata_mismatch and (
-            token.epoch is not None or self._runtime_epoch is not None
-        ):
-            try:
-                persisted_epoch = int(metadata.get("maintenance_epoch", ""))
-            except (TypeError, ValueError):
-                raise OperationAdmissionError(
-                    "persisted maintenance epoch is invalid"
-                ) from None
-            if token.epoch != persisted_epoch or self._runtime_epoch != persisted_epoch:
-                raise OperationAdmissionError("persisted maintenance epoch is stale")
-        if not allow_metadata_mismatch and metadata.get("embedding_model") not in (
-            None,
-            self._config.embedding_model,
-        ):
-            raise OperationAdmissionError("persisted embedding model is stale")
-        if not allow_metadata_mismatch and metadata.get("embedding_dim") not in (
-            None,
-            str(expected_dim),
-        ):
-            raise OperationAdmissionError("persisted embedding dimension is stale")
-        if not allow_metadata_mismatch and metadata.get("vec_dim") not in (
-            None,
-            str(expected_dim),
-        ):
-            raise OperationAdmissionError("persisted vector dimension is stale")
-        if token.vec_dim not in (None, expected_dim):
-            raise OperationAdmissionError("admitted vector dimension mismatch")
-
-    def _finalize_vec_schema(self, db_path: pathlib.Path) -> None:
-        """Apply the reversible-wrapper vec schema work after repair succeeds."""
-        conn = sqlite3.connect(str(db_path))
-        try:
-            self._vector_available = True
-            try:
-                conn.enable_load_extension(True)
-                try:
-                    import sqlite_vec
-
-                    sqlite_vec.load(conn)
-                except (ImportError, AttributeError):
-                    conn.load_extension("vec0")
-            except Exception:
-                self._vector_available = False
-                pass  # sqlite-vec not available at platform level; graceful degradation active
-            self._migrate_vec_embeddings(conn)
-            self._create_vec_embeddings(conn)
-            conn.commit()
-        finally:
-            conn.close()
-
-    @staticmethod
-    def _embedding_dimensions(db_path: pathlib.Path) -> tuple[set[int], int | None]:
-        """Return stored vector dimensions and the sqlite-vec table dimension."""
-        conn = sqlite3.connect(str(db_path))
-        conn.execute("PRAGMA busy_timeout=5000")
-        try:
-            rows = conn.execute(
-                "SELECT DISTINCT LENGTH(vector) / 4 FROM embeddings "
-                "WHERE vector IS NOT NULL"
-            ).fetchall()
-            stored_dims = {int(row[0]) for row in rows if row[0] is not None}
-            vec_row = conn.execute(
-                "SELECT sql FROM sqlite_master "
-                "WHERE type='table' AND name='vec_embeddings'"
-            ).fetchone()
-        finally:
-            conn.close()
-        vec_match = (
-            re.search(r"float\[(\d+)\]", vec_row[0], re.IGNORECASE)
-            if vec_row and vec_row[0]
-            else None
-        )
-        return stored_dims, int(vec_match.group(1)) if vec_match else None
-
-    @staticmethod
-    def _restore_embedding_backup(
-        db_path: pathlib.Path, backup_path: pathlib.Path
-    ) -> None:
-        """Restore a pre-migration SQLite backup without copying live WAL files."""
-        source = sqlite3.connect(str(backup_path))
-        target = sqlite3.connect(str(db_path))
-        try:
-            source.backup(target)
-        finally:
-            target.close()
-            source.close()
-
-    def _repair_embedding_dimension(self, db_path: pathlib.Path) -> bool:
-        """Back up and re-embed a brain whose stored identity is inconsistent.
-
-        Migration runs during initialization, before the provider starts its
-        worker or exposes a retriever. cashew-brain owns the destructive
-        re-embedding operation; this adapter adds detection, a mandatory
-        profile-scoped backup, postcondition validation, and rollback. It uses
-        the same advisory lock as the synchronous sleep cycle so participating
-        maintenance operations do not overlap. Broader writer coordination is
-        deliberately outside this helper's scope.
-        """
-        lock_path = lock_path_for_db(db_path)
-        try:
-            with admit_operation(
-                graph_path=db_path,
-                cache_path=(
-                    None if self._cache_writes_disabled else self._embedding_cache_path
-                ),
-                model=self._config.embedding_model if self._config else None,
-                embedding_dim=self._active_embedding_dimension(),
-                epoch=self._runtime_epoch,
-                supervisor=self._embedding_supervisor,
-                embedding_generation=self._embedding_generation,
-                exclusive=True,
-                cache_exclusive=True,
-                deadline=0.1,
-            ):
-                return self._repair_embedding_dimension_locked(db_path)
-        except (MaintenanceLockAcquisitionError, OperationAdmissionError) as exc:
-            if isinstance(exc, OperationAdmissionError):
-                logger.warning(
-                    "embedding migration deferred; another Cashew process holds %s",
-                    lock_path,
-                )
-            required = self._embedding_migration_required(db_path)
-            logger.warning(
-                "embedding identity %s; unable to acquire %s; using keyword-only recall",
-                "could not be verified" if required else "inspection deferred",
-                lock_path,
-                exc_info=True,
-            )
-            return False
-
     def _active_embedding_dimension(self) -> int | None:
         """Return only a dimension verified by this provider's child worker."""
         supervisor = self._embedding_supervisor
@@ -1799,319 +1386,24 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
             return None
         return supervisor.dimension
 
-    @staticmethod
-    def _active_embedding_ids(db_path: pathlib.Path) -> set[str]:
-        """Return the exact upstream rows a migration is expected to re-embed."""
-        conn = sqlite3.connect(str(db_path))
-        try:
-            rows = conn.execute(
-                "SELECT id FROM thought_nodes "
-                "WHERE (decayed IS NULL OR decayed = 0) "
-                "AND content IS NOT NULL AND TRIM(content) != ''"
-            ).fetchall()
-            return {str(row[0]) for row in rows}
-        finally:
-            conn.close()
+    def _profile_identity(self, model: str) -> storage.ProfileIdentity:
+        return storage.ProfileIdentity(
+            model,
+            self._active_embedding_dimension(),
+            self._runtime_epoch,
+            self._embedding_supervisor,
+            self._embedding_generation,
+        )
 
-    @staticmethod
-    def _active_embedding_models(db_path: pathlib.Path) -> set[str]:
-        """Return model identities for the live rows a repair must replace."""
-        conn = sqlite3.connect(str(db_path))
-        try:
-            rows = conn.execute(
-                "SELECT DISTINCT e.model FROM embeddings e "
-                "JOIN thought_nodes n ON n.id = e.node_id "
-                "WHERE (n.decayed IS NULL OR n.decayed = 0) "
-                "AND n.content IS NOT NULL AND TRIM(n.content) != ''"
-            ).fetchall()
-            return {str(row[0]) for row in rows if row[0] is not None}
-        finally:
-            conn.close()
-
-    @staticmethod
-    def _migration_postconditions(
-        db_path: pathlib.Path,
-        *,
-        expected_ids: set[str],
-        expected_model: str,
-        expected_dimension: int,
-        vec_dimension: int | None,
+    def _validate_runtime_identity(
+        self, admission: OperationAdmission | None = None
     ) -> None:
-        """Validate every active embedding before retaining destructive work."""
-        conn = sqlite3.connect(str(db_path))
-        try:
-            rows = conn.execute(
-                "SELECT e.node_id, e.model, LENGTH(e.vector) / 4 "
-                "FROM embeddings e JOIN thought_nodes n ON n.id = e.node_id "
-                "WHERE (n.decayed IS NULL OR n.decayed = 0) "
-                "AND n.content IS NOT NULL AND TRIM(n.content) != ''"
-            ).fetchall()
-            actual_ids = {str(row[0]) for row in rows}
-            if actual_ids != expected_ids:
-                raise RuntimeError("migration postcondition active node IDs mismatch")
-            if any(
-                row[1] != expected_model or int(row[2]) != expected_dimension
-                for row in rows
-            ):
-                raise RuntimeError(
-                    "migration postcondition model or dimension mismatch"
-                )
-            if vec_dimension is not None:
-                extension_enabled = False
-                try:
-                    conn.enable_load_extension(True)
-                    extension_enabled = True
-                    import sqlite_vec
-
-                    sqlite_vec.load(conn)
-                except Exception:
-                    # sqlite-vec is optional at this boundary. A platform can
-                    # retain its schema while losing the native extension;
-                    # exact ordinary embedding identity still authorizes the
-                    # ready BFS path, while finalization reports vec degraded.
-                    logger.info(
-                        "sqlite-vec unavailable during migration postcondition validation; "
-                        "skipping vec row check"
-                    )
-                else:
-                    vec_ids = {
-                        str(row[0])
-                        for row in conn.execute(
-                            "SELECT node_id FROM vec_embeddings"
-                        ).fetchall()
-                    }
-                    if vec_ids != expected_ids:
-                        raise RuntimeError(
-                            "migration postcondition vec node IDs mismatch"
-                        )
-                finally:
-                    if extension_enabled:
-                        conn.enable_load_extension(False)
-        finally:
-            conn.close()
-
-    def _embedding_migration_required(self, db_path: pathlib.Path) -> bool:
-        """Fail closed unless a read-only inspection proves migration is unnecessary."""
-        if self._config is None:
-            return True
-        try:
-            expected_dim = self._active_embedding_dimension()
-            if expected_dim is None:
-                return True
-            stored_dims, vec_dim = self._embedding_dimensions(db_path)
-            stored_models = self._active_embedding_models(db_path)
-            metadata = self._runtime_metadata(db_path)
-        except Exception:
-            logger.warning(
-                "could not inspect embedding dimensions after lock acquisition failure",
-                exc_info=True,
-            )
-            return True
-
-        stored_mismatch = bool(stored_dims) and stored_dims != {expected_dim}
-        vec_mismatch = vec_dim is not None and vec_dim != expected_dim
-        model_mismatch = bool(stored_models) and stored_models != {
-            self._config.embedding_model
-        }
-        persisted_model_mismatch = metadata.get("embedding_model") not in (
-            None,
-            self._config.embedding_model,
+        token = admission or current_admission()
+        if token is None or self._db_path is None or self._config is None:
+            raise OperationAdmissionError("operation has no active identity")
+        storage.validate_runtime_identity(
+            self._db_path, self._profile_identity(self._config.embedding_model), token
         )
-        persisted_dim_mismatch = metadata.get("embedding_dim") not in (
-            None,
-            str(expected_dim),
-        )
-        return (
-            stored_mismatch
-            or vec_mismatch
-            or model_mismatch
-            or persisted_model_mismatch
-            or persisted_dim_mismatch
-        )
-
-    def _repair_embedding_dimension_locked(self, db_path: pathlib.Path) -> bool:
-        """Repair embedding identity while the cross-process Cashew lock is held."""
-        if self._config is None:
-            return False
-        try:
-            expected_dim = self._active_embedding_dimension()
-            if expected_dim is None:
-                logger.warning(
-                    "embedding dimension unavailable from owned child; migration skipped"
-                )
-                return False
-            stored_dims, vec_dim = self._embedding_dimensions(db_path)
-            stored_models = self._active_embedding_models(db_path)
-            metadata = self._runtime_metadata(db_path)
-        except Exception:
-            logger.warning(
-                "could not inspect embedding dimensions; migration skipped",
-                exc_info=True,
-            )
-            return False
-
-        stored_mismatch = bool(stored_dims) and stored_dims != {expected_dim}
-        vec_mismatch = vec_dim is not None and vec_dim != expected_dim
-        model_mismatch = bool(stored_models) and stored_models != {
-            self._config.embedding_model
-        }
-        persisted_model_mismatch = metadata.get("embedding_model") not in (
-            None,
-            self._config.embedding_model,
-        )
-        persisted_dim_mismatch = metadata.get("embedding_dim") not in (
-            None,
-            str(expected_dim),
-        )
-        if not (
-            stored_mismatch
-            or vec_mismatch
-            or model_mismatch
-            or persisted_model_mismatch
-            or persisted_dim_mismatch
-        ):
-            return True
-
-        from ._vendor.core.backup import create_backup
-
-        backup_dir = db_path.parent / "backups"
-        backup = create_backup(str(db_path), str(backup_dir))
-        if backup is None:
-            logger.warning(
-                "embedding identity mismatch detected (stored=%s models=%s vec=%s expected=%s/%s), "
-                "but backup failed; migration skipped",
-                sorted(stored_dims),
-                sorted(stored_models),
-                vec_dim,
-                self._config.embedding_model,
-                expected_dim,
-            )
-            return False
-
-        backup_path = pathlib.Path(backup)
-        expected_ids = self._active_embedding_ids(db_path)
-        expected_count = len(expected_ids)
-        try:
-            from ._vendor.scripts.migrate_embeddings import migrate_embeddings
-
-            summary = migrate_embeddings(str(db_path), confirm=True, quiet=True)
-            embedded_count = summary.get("nodes_embedded")
-            if (
-                not isinstance(embedded_count, int)
-                or isinstance(embedded_count, bool)
-                or embedded_count != expected_count
-            ):
-                raise RuntimeError(
-                    "migration embedded "
-                    f"{embedded_count!r} nodes; expected {expected_count}"
-                )
-            stored_after, vec_after = self._embedding_dimensions(db_path)
-            if stored_after and stored_after != {expected_dim}:
-                raise RuntimeError(
-                    f"stored embeddings remain at dimensions {sorted(stored_after)}"
-                )
-            if vec_after is not None and vec_after != expected_dim:
-                raise RuntimeError(f"vec_embeddings remains at dimension {vec_after}")
-            self._migration_postconditions(
-                db_path,
-                expected_ids=expected_ids,
-                expected_model=self._config.embedding_model,
-                expected_dimension=expected_dim,
-                vec_dimension=vec_after,
-            )
-        except Exception:
-            logger.warning(
-                "embedding migration failed; restoring pre-migration backup %s",
-                backup_path,
-                exc_info=True,
-            )
-            try:
-                self._restore_embedding_backup(db_path, backup_path)
-            except Exception:
-                logger.warning(
-                    "embedding migration rollback failed for %s",
-                    db_path,
-                    exc_info=True,
-                )
-            return False
-
-        logger.info(
-            "embedding migration complete: stored=%s models=%s vec=%s expected=%s/%s "
-            "nodes_embedded=%s backup=%s",
-            sorted(stored_dims),
-            sorted(stored_models),
-            vec_dim,
-            self._config.embedding_model,
-            expected_dim,
-            summary.get("nodes_embedded", 0),
-            backup_path,
-        )
-        return True
-
-    def _migrate_vec_embeddings(self, conn: sqlite3.Connection) -> None:
-        """Migrate vec_embeddings from old schema (no node_id, no distance_metric)
-        to the canonical schema matching upstream cashew-brain v1.1.0.
-
-        Old schema:  USING vec0(embedding float[384])
-        New schema:  USING vec0(node_id TEXT primary key, embedding float[384] distance_metric=cosine)
-
-        The old schema caused _retrieve_with_vec to return rowid values that never
-        matched thought_nodes.id (SHA hashes), making vec search always return 0.
-        """
-        try:
-            cursor = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='vec_embeddings'"
-            )
-            if cursor.fetchone() is None:
-                return
-            has_node_id = False
-            try:
-                conn.execute("SELECT node_id FROM vec_embeddings LIMIT 1")
-                has_node_id = True
-            except Exception:
-                pass
-            if not has_node_id:
-                logger.info(
-                    "Migrating vec_embeddings from old schema (dropping and recreating)"
-                )
-                conn.execute("DROP TABLE vec_embeddings")
-        except Exception:
-            logger.info(
-                "sqlite-vec extension failed to load; vec_embeddings migration skipped"
-            )
-
-    def _create_vec_embeddings(self, conn: sqlite3.Connection) -> None:
-        try:
-            cursor = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='vec_embeddings'"
-            )
-            if cursor.fetchone() is not None:
-                return
-            conn.enable_load_extension(True)
-            try:
-                import sqlite_vec
-
-                sqlite_vec.load(conn)
-            except (ImportError, AttributeError):
-                conn.load_extension("vec0")
-            # sqlite-vec schema is semantic state.  It may only be created with
-            # the active child-worker dimension; never load a parent LocalBackend
-            # or guess a fallback dimension here.
-            dim = self._active_embedding_dimension()
-            if dim is None:
-                logger.warning(
-                    "embedding dimension unavailable from owned child; vec schema deferred"
-                )
-                return
-            conn.execute(f"""
-                CREATE VIRTUAL TABLE IF NOT EXISTS vec_embeddings
-                USING vec0(node_id TEXT primary key, embedding float[{dim}] distance_metric=cosine)
-            """)
-            logger.debug(f"vec_embeddings virtual table ready (dim={dim})")
-        except Exception:
-            logger.info(
-                "sqlite-vec extension failed to load; semantic search will use fallback"
-            )
 
     def _enrich_results(
         self,
@@ -2929,6 +2221,20 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
             release_provider_scrub_filters()
             self._log_scrub_acquired = False
 
+    def _publish_prefetch_context(
+        self,
+        context: str,
+        db_path: pathlib.Path,
+        ledger: OutcomeLedger,
+        generation: int,
+    ) -> str:
+        with self._sync_state_lock:
+            if self._db_path == db_path and self._outcome_current_locked(
+                ledger, generation
+            ):
+                return context
+            return ""
+
     def prefetch(  # noqa: C901 - retrieval fallback branches preserve the adapter contract
         self,
         query: str,
@@ -2983,8 +2289,11 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                         len(cue),
                         len(query),
                     )
-                    return self._format_context(
+                    context = self._format_context(
                         copy.deepcopy(list(warm_result.nodes[: identity.recall_limit]))
+                    )
+                    return self._publish_prefetch_context(
+                        context, db_path, ledger, generation
                     )
                 cue_words = set(w for w in cue_lower.split() if len(w) > 3)
                 query_words = set(w for w in query_lower.split() if len(w) > 3)
@@ -2994,8 +2303,11 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                         len(cue),
                         len(query),
                     )
-                    return self._format_context(
+                    context = self._format_context(
                         copy.deepcopy(list(warm_result.nodes[: identity.recall_limit]))
+                    )
+                    return self._publish_prefetch_context(
+                        context, db_path, ledger, generation
                     )
             logger.info(
                 "prefetch warm cache MISS (%d cue(s) in cache) — falling through to cold retrieval",
@@ -3028,6 +2340,13 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
             keyword_failed = False
             try:
                 with self._operation_admission() as admission:
+                    # Admission can wait while this instance is stopped and
+                    # initialized again, even against the same profile.
+                    with self._sync_state_lock:
+                        if not self._outcome_current_locked(ledger, generation):
+                            return ""
+                    if admission.graph_path != db_path.resolve(strict=False):
+                        return ""
                     try:
                         results = _retrieve_with_embedding_wait(
                             db_path=str(db_path),

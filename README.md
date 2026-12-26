@@ -358,8 +358,12 @@ successful `hermes memory status` command as a full integrity check.
 - **Failed, stopping, or stopped** require attention to the reported lifecycle
   state; installed files alone do not establish an active worker.
 
-Concurrent sessions coordinate access to the same profile through advisory
-leases. Contended maintenance can skip a cycle, and writer admission can time
+Concurrent sessions in one Hermes process have separate provider lifetimes and
+embedding workers. Sessions in the same profile share its graph and embedding
+cache, coordinated through advisory leases. Separate profiles use different
+graphs and caches, and separately installed copies load their own source.
+Shutting down a session does not stop another session's worker.
+Contended maintenance can skip a cycle, and writer admission can time
 out. A lock warning is a reason to inspect competing sessions and maintenance,
 not to delete lock files or the SQLite journal. Stop competing processes before
 intentional model migration. These protections apply to participating clients;

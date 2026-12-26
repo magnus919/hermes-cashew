@@ -9,9 +9,16 @@ from __future__ import annotations
 
 import pathlib
 import sqlite3
+import threading
+from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Any, cast
 
-from .admission import OperationAdmissionError, admit_operation, current_admission
+from .admission import (
+    OperationAdmission,
+    OperationAdmissionError,
+    admit_operation,
+    current_admission,
+)
 
 if TYPE_CHECKING:
     from .embedding_process import EmbeddingSupervisor
@@ -42,10 +49,68 @@ UPSTREAM_KNOWN_DIMS: dict[str, int] = {
 # cashew-brain at the pinned composite source. See docs/upstream-compatibility.md
 # for their readers and removal criteria.
 UPSTREAM_COMPATIBILITY_SHIMS = (
-    "core.config.config.embedding_model",
+    "core.config.get_embedding_model",
     "core.embedding_service._default_service",
-    "core.embedding_service._KNOWN_DIMS[model]",
+    "core.embedding_service._KNOWN_DIMS",
 )
+_INSTALL_ROUTER_LOCK = threading.Lock()
+
+
+def _admitted_service(
+    admission: OperationAdmission | None,
+) -> GenerationBoundEmbeddingService:
+    if (
+        admission is None
+        or admission.lease_owner is None
+        or admission.lease_owner.closed
+    ):
+        raise OperationAdmissionError("embedding service operation is not admitted")
+    service = getattr(admission.supervisor, "_graph_embedding_service", None)
+    if not isinstance(service, GenerationBoundEmbeddingService):
+        raise OperationAdmissionError("embedding service generation is not bound")
+    service.require_admission(admission)
+    return service
+
+
+class _AdmissionEmbeddingService:
+    """Stable upstream singleton that never chooses an ambient provider."""
+
+    @property
+    def dim(self) -> int:
+        return _admitted_service(current_admission()).dim
+
+    @property
+    def model(self) -> str:
+        return _admitted_service(current_admission()).model
+
+    def embed_np(self, texts: list[str]) -> Any:
+        return _admitted_service(current_admission()).embed_np(texts)
+
+    def embed(self, text: Any) -> Any:
+        return _admitted_service(current_admission()).embed(text)
+
+
+class _AdmissionDimensions(Mapping[str, int]):
+    def __init__(self, known: Mapping[str, int]) -> None:
+        self._known = known
+
+    def __getitem__(self, model: str) -> int:
+        admission = current_admission()
+        if admission is not None:
+            service = _admitted_service(admission)
+            if model == service.model:
+                return service.dim
+            raise OperationAdmissionError("embedding dimension model mismatch")
+        if model not in self._known:
+            # Upstream's missing-key path would load SentenceTransformer here.
+            raise OperationAdmissionError("embedding dimension is not admitted")
+        return self._known[model]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._known)
+
+    def __len__(self) -> int:
+        return len(self._known)
 
 
 def publish_embedding_binding(
@@ -55,9 +120,8 @@ def publish_embedding_binding(
     cache_path: pathlib.Path,
     model: str,
     dimension: int,
-    expected_dimension: int,
 ) -> None:
-    """Publish a binding after worker handshake and profile cache setup."""
+    """Bind a verified generation and install the admission router once."""
     from ._vendor.core import config as _config
     from ._vendor.core import embedding_service as _service
     from .embedding_process import NoInProcessEmbeddingBackend, ProcessEmbeddingBackend
@@ -79,16 +143,27 @@ def publish_embedding_binding(
         ),
         supervisor,
         cache_path=cache_path,
+        cache_disabled=isinstance(raw_cache, NoopEmbeddingCache),
         model=model,
         dimension=dimension,
     )
-    # Ownership already excludes other publishers. Never reset the singleton
-    # on close: upstream would lazily replace it with a local encoder.
+
+    def configured_model() -> str:
+        admission = current_admission()
+        if admission is None:
+            # Module-level calibration during imports uses the upstream default,
+            # never the profile that happened to initialize first.
+            return cast(str, _config.DEFAULT_EMBEDDING_MODEL)
+        return _admitted_service(admission).model
+
     with supervisor.serve_generation():
-        _config.config.embedding_model = model
-        if expected_dimension == 0:
-            _service._KNOWN_DIMS[model] = dimension
-        _service._default_service = service
+        supervisor._graph_embedding_service = service
+        with _INSTALL_ROUTER_LOCK:
+            if not isinstance(_service._default_service, _AdmissionEmbeddingService):
+                _config.get_embedding_model = configured_model
+                _service._KNOWN_DIMS = _AdmissionDimensions(_service._KNOWN_DIMS)
+                # Never reset this on close: upstream would reopen a local encoder.
+                _service._default_service = _AdmissionEmbeddingService()
 
 
 class NoopEmbeddingCache:
@@ -229,14 +304,33 @@ class GenerationBoundEmbeddingService:
         supervisor: "EmbeddingSupervisor",
         *,
         cache_path: pathlib.Path | None = None,
+        cache_disabled: bool = False,
         model: str | None = None,
         dimension: int | None = None,
     ) -> None:
         self._service = service
         self._supervisor = supervisor
         self._cache_path = cache_path
+        self._admitted_cache_path = (
+            cache_path.resolve(strict=False)
+            if cache_path is not None and not cache_disabled
+            else None
+        )
         self._model = model
         self._dimension = dimension
+        self._generation = getattr(supervisor, "generation", None)
+
+    def require_admission(self, admission: OperationAdmission) -> None:
+        if (
+            admission.supervisor is not self._supervisor
+            or admission.embedding_generation != self._generation
+            or admission.model != self._model
+            or admission.embedding_dim != self._dimension
+            or admission.cache_path != self._admitted_cache_path
+        ):
+            raise OperationAdmissionError(
+                "embedding service admission identity mismatch"
+            )
 
     @property
     def model(self) -> str:

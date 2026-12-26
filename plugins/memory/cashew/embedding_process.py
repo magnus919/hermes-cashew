@@ -25,6 +25,8 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     import numpy as np
 
+    from .embedding_compat import GenerationBoundEmbeddingService
+
 from .embedding import DEFAULT_EMBEDDING_DEVICE, normalize_embedding_device
 
 logger = logging.getLogger(__name__)
@@ -33,7 +35,7 @@ _MAX_FRAME = 16 * 1024 * 1024
 _MAX_DIMENSION = 65536
 _ENCODE_ENVELOPE_BYTES = 1024
 _OWNER_LOCK = threading.Lock()
-_OWNER: EmbeddingSupervisor | None = None
+_OWNERS: dict[object, EmbeddingSupervisor] = {}
 _CALLER_WAIT: contextvars.ContextVar[float | None] = contextvars.ContextVar(
     "cashew_embedding_caller_wait", default=None
 )
@@ -88,7 +90,7 @@ def embedding_caller_wait(seconds: float) -> Iterator[None]:
 
 
 class EmbeddingSupervisor:
-    """Exclusive, bounded owner of one embedding worker generation."""
+    """Exclusive, bounded owner of one embedding worker generation per scope."""
 
     def __init__(
         self,
@@ -97,6 +99,7 @@ class EmbeddingSupervisor:
         device: object,
         dimension: int,
         cache_dir: Path,
+        owner_key: object = None,
         startup_timeout: float = 60.0,
         wait_timeout: float = 30.0,
         active_timeout: float = 30.0,
@@ -125,6 +128,8 @@ class EmbeddingSupervisor:
         self.cache_dir = Path(cache_dir)
         self.backoff_base = backoff_base
         self.generation = uuid.uuid4().hex
+        self._owner_key = owner_key
+        self._graph_embedding_service: GenerationBoundEmbeddingService | None = None
         self._request_lock = threading.Lock()
         # Covers an entire upstream EmbeddingService call, including cache hits
         # and empty-text fast paths that never reach ProcessEmbeddingBackend.
@@ -166,18 +171,16 @@ class EmbeddingSupervisor:
         return child_env
 
     def _claim_owner(self) -> None:
-        global _OWNER
         with _OWNER_LOCK:
-            if _OWNER is not None:
+            if self._owner_key in _OWNERS:
                 raise EmbeddingUnavailable(EmbeddingFailure.OWNED)
-            _OWNER = self
+            _OWNERS[self._owner_key] = self
 
     def _release_owner(self) -> None:
-        global _OWNER
         released = False
         with _OWNER_LOCK:
-            if _OWNER is self:
-                _OWNER = None
+            if _OWNERS.get(self._owner_key) is self:
+                del _OWNERS[self._owner_key]
                 released = True
         if not released:
             return
@@ -656,6 +659,7 @@ class EmbeddingSupervisor:
             return min(self.teardown_timeout, max(0.0, deadline - time.monotonic()))
 
         self._closed = True
+        self._graph_embedding_service = None
         # A caller-provided timeout is the owner's total shutdown budget. Give
         # an admitted request that full remaining window to release its slot;
         # teardown operations themselves retain their shorter phase cap.
@@ -709,6 +713,6 @@ class EmbeddingSupervisor:
 def _close_owner_for_tests() -> None:
     """Release process state between isolated pytest cases."""
     with _OWNER_LOCK:
-        owner = _OWNER
-    if owner is not None:
+        owners = list(_OWNERS.values())
+    for owner in owners:
         owner.close()

@@ -94,7 +94,7 @@ the reviewed Cashew engine ships inside the plugin. No manual direct-URL install
 is needed after installation or a Hermes environment rebuild.
 
 The bundled engine is the selected composite commit
-`fcb4919ac37144bfbeb822eaafc668a4bdceb791`. Its schema, retrieval, session, sleep,
+`544cff507137eb69193b45689a5ba1f40f7a853d`. Its schema, retrieval, session, sleep,
 and integrity algorithms remain upstream-owned. A private namespace prevents an
 older separately installed `cashew-brain` from replacing it. The bundle includes
 the upstream MIT license, a pristine source snapshot, and a file-by-file provenance

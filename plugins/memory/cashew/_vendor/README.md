@@ -4,7 +4,7 @@ This is a private dependency snapshot, not a local engine implementation.
 `provenance.json` identifies the immutable upstream archive, commit, tree, and
 original/runtime hashes. `LICENSE` preserves the upstream MIT notice.
 
-`pristine-core.tar.gz` contains all 24 original `core` files and the original
+`pristine-core.tar.gz` contains all 25 original `core` files and the original
 `scripts/migrate_embeddings.py` used by the adapter. Runtime copies preserve
 algorithms. The only packaging transformations are:
 
@@ -16,7 +16,7 @@ algorithms. The only packaging transformations are:
 From the repository root, reproduce the snapshot using:
 
 ```sh
-python scripts/vendor-cashew.py /path/to/fcb4919ac37144bfbeb822eaafc668a4bdceb791.tar.gz
+python scripts/vendor-cashew.py /path/to/544cff507137eb69193b45689a5ba1f40f7a853d.tar.gz
 python scripts/verify-cashew-baseline.py
 ```
 

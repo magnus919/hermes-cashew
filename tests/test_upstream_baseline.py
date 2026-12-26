@@ -12,16 +12,16 @@ from tests.candidate_contracts import run_promotion_contracts
 
 CASHEW_ARCHIVE_URL = (
     "https://github.com/magnus919/true/archive/"
-    "fcb4919ac37144bfbeb822eaafc668a4bdceb791.tar.gz"
+    "544cff507137eb69193b45689a5ba1f40f7a853d.tar.gz"
 )
 CASHEW_SESSION_SHA256 = (
-    "0ce60cc63adf4fb7136581aee722bb10e9a344e556b6fb98f4d46855d53c36cd"
+    "0f8715372795a5be4f3113fbba9ed26e61ceb692f3da1ef912f071e4a1c8149d"
 )
 CASHEW_INTEGRITY_SHA256 = (
     "80e928c4a073aadb9340095a27b65f03512393d9c1e03cfd025e9aa70d99b9ba"
 )
 CASHEW_ARCHIVE_SHA256 = (
-    "23765a473ab550db86856fd4b8f0a011d6046196f2e87ebb263a752e8d114db3"
+    "e51caf207ed1feeddd4c8d4162d2246830e45d3ec3d893abe83206b57191f8c5"
 )
 MINIMUM_SQLITE = (3, 35, 0)
 
@@ -29,7 +29,14 @@ MINIMUM_SQLITE = (3, 35, 0)
 def test_installed_cashew_has_selected_source_provenance() -> None:
     from plugins.memory.cashew._vendor.verify import verify
 
-    assert verify()["commit"] == "fcb4919ac37144bfbeb822eaafc668a4bdceb791"
+    manifest = verify()
+    assert manifest["commit"] == "544cff507137eb69193b45689a5ba1f40f7a853d"
+    assert manifest["tree"] == "94f632e252bf4a9cbbc553e366861cbdfe124ff2"
+    assert manifest["archive_url"] == CASHEW_ARCHIVE_URL
+    assert manifest["archive_sha256"] == CASHEW_ARCHIVE_SHA256
+    files = manifest["files"]
+    assert files["core/session.py"]["runtime_sha256"] == CASHEW_SESSION_SHA256
+    assert files["core/integrity.py"]["runtime_sha256"] == CASHEW_INTEGRITY_SHA256
 
 
 def test_installed_cashew_exposes_connection_owned_integrity_api() -> None:

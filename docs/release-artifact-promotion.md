@@ -1,0 +1,45 @@
+# v0.11.0 release artifact promotion
+
+Release only the wheel and sdist that passed qualification. The v0.11.0 tag
+run does not rebuild or fall back to different files.
+
+1. Keep the exact candidate at canonical `main`. Complete and verify the
+   managed qualification before creating the first Release run.
+2. Run Release on `main` with `verify_promotion` off (the default). Both
+   writers must skip. Record the successful exact run, attempt, and
+   `dist-<attempt>` artifact ID. Independently qualify the files downloaded
+   from that artifact, and record their filename, byte length and SHA-256.
+3. The repository owner personally posts one plain-text qualification comment
+   on [#272](https://github.com/magnus919/hermes-cashew/issues/272). The first
+   line is `CASHEW RELEASE QUALIFICATION v1`. The rest is a JSON object with
+   exactly `candidate` (the full Git SHA), `run_id`, `attempt`, `artifact_id`
+   (positive JSON integers), and `files`. The `files` object keys are exactly
+   `hermes_cashew-0.11.0-py3-none-any.whl` and `hermes_cashew-0.11.0.tar.gz`;
+   each value is an object containing `size` (bytes, as an integer) and
+   `sha256` (64 lowercase hex characters). Do not wrap the comment in a code
+   fence or edit it after posting. It must follow completed source
+   qualification and precede the original consumer run, at distinct UTC
+   seconds. This is not managed scanner approval or tag authorization.
+4. Separately authorize a second main Release dispatch with `verify_promotion`
+   on. It checks the same owner record, downloads the approved artifact and
+   verifies both files before uploading them as a **new** attempt artifact.
+   Archive, wheel-host and managed gates use the new artifact or existing
+   verdict as appropriate. Check both writers skipped, and independently
+   compare the extracted files with the approved originals. This run cannot
+   be the source rehearsal. Do not rerun the original rehearsal after approval.
+5. Only with separate publication authorization, push the single new v0.11.0
+   tag to the exact canonical candidate. A lightweight tag avoids annotation
+   delivery ambiguity. An annotated tag is accepted only if the original push
+   event identifies its exact tag object, and that object directly targets the
+   candidate. The original source rehearsal artifact must remain available.
+   Both writers recheck the owner record and exact tag object, and compare
+   the current tag attempt's files with the qualification before writing.
+
+To revoke, personally post `CASHEW RELEASE QUALIFICATION REVOCATION v1`
+followed by one JSON object with only `approval_url` (the comment permalink).
+Editing, deleting, minimizing, or adding a second qualification record for the
+same candidate stops promotion. Do not substitute a later approval into a run,
+move the tag, overwrite assets, or retry only failed publisher jobs. If either
+destination may have been written, reconcile the public package and any exact
+GitHub release/draft read-only before seeking separate recovery authorization.
+Independently verify the public notes, published files and install after release.

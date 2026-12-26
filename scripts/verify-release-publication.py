@@ -496,12 +496,101 @@ def verify_managed(stage: str) -> None:
     )
 
 
-def prepare_pypi(tag: str, sha: str) -> None:
+def promotion_state(sha: str, *, issued: bool = False):
+    import release_promotion as promotion
+
+    return promotion.live(
+        github_json, sha, issued_id=promotion.env_id("DIST_ID") if issued else None
+    )
+
+
+def require_promoted_files(
+    tag: str, sha: str, directory: Path | None, expected: dict[str, File] | None = None
+) -> str | None:
+    if tag != "v0.11.0":
+        return None
+    record, receipt, tag_object = promotion_state(sha, issued=True)
+    require(
+        receipt == os.environ["EXPECTED_PROMOTION"], "promotion approval or run changed"
+    )
+    files = promotion_files(record)
+    reason = "writer's distribution differs from approved rehearsal"
+    require(expected is None or expected == files, reason)
+    check_promotion_files(directory, files, reason)
+    return tag_object
+
+
+def promotion_files(record: dict) -> dict[str, File]:
+    return {
+        filename: File(item["size"], item["sha256"])
+        for filename, item in record["files"].items()
+    }
+
+
+def require_approved_tag(sha: str, approved_tag: str | None) -> None:
+    if approved_tag is not None:
+        from release_promotion import tag_object
+
+        require(
+            tag_object(github_json, sha) == approved_tag, "approved tag object changed"
+        )
+
+
+def check_promotion_files(
+    directory: Path | None, files: dict[str, File], reason: str
+) -> None:
+    require(
+        directory is not None
+        and not directory.is_symlink()
+        and set(p.name for p in directory.iterdir()) == set(files)
+        and all(
+            (directory / name).is_file()
+            and not (directory / name).is_symlink()
+            and (directory / name).stat().st_size == file.size
+            for name, file in files.items()
+        )
+        and expected_files(directory, "0.11.0") == files,
+        reason,
+    )
+
+
+def resolve_promotion(sha: str, directory: Path | None, *, verify: bool) -> None:
+    from release_promotion import require_checkout
+
+    require_checkout(sha)
+    if not verify:
+        require(
+            not Path("dist").exists() and not Path("dist").is_symlink(),
+            "promotion requires an empty dist destination",
+        )
+    record, receipt, _ = promotion_state(sha)
+    if verify:
+        require(
+            receipt == os.environ["EXPECTED_PROMOTION"],
+            "promotion approval or run changed",
+        )
+        check_promotion_files(
+            directory,
+            promotion_files(record),
+            "downloaded distribution differs from approved rehearsal",
+        )
+        output = f"promotion={receipt}\n"
+    else:
+        output = (
+            f"run-id={record['run_id']}\nartifact-id={record['artifact_id']}\n"
+            f"promotion={receipt}\n"
+        )
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as outputs:
+        outputs.write(output)
+
+
+def prepare_pypi(tag: str, sha: str, directory: Path | None = None) -> None:
     verify_tag(tag, sha)
     verify_managed("pypi")
     require_default_head(sha)
     validate_upgrade_warning(tag, sha)
     verify_tag(tag, sha)
+    require_promoted_files(tag, sha, directory)
 
 
 def stage_draft(tag: str, sha: str, expected: dict[str, File], directory: Path) -> None:
@@ -511,6 +600,10 @@ def stage_draft(tag: str, sha: str, expected: dict[str, File], directory: Path) 
     require_default_head(sha)
     validate_upgrade_warning(tag, sha)
     verify_tag(tag, sha)
+    approved_tag = require_promoted_files(tag, sha, directory, expected)
+    if approved_tag is not None:
+        require_unique_release(tag)
+        require_approved_tag(sha, approved_tag)
     warning = upgrade_warning(tag, sha)
     draft = github_json(
         f"{GITHUB_API}/releases",
@@ -541,6 +634,7 @@ def stage_draft(tag: str, sha: str, expected: dict[str, File], directory: Path) 
         require(digest([data]) == local, f"local artifact changed: {name}")
         query = urlencode({"name": name})
         verify_tag(tag, sha)
+        require_approved_tag(sha, approved_tag)
         asset = json.loads(
             b"".join(
                 github_request(
@@ -561,7 +655,11 @@ def stage_draft(tag: str, sha: str, expected: dict[str, File], directory: Path) 
 
 
 def publish_draft(
-    tag: str, sha: str, expected: dict[str, File], release_id: int
+    tag: str,
+    sha: str,
+    expected: dict[str, File],
+    release_id: int,
+    directory: Path | None = None,
 ) -> None:
     endpoint = f"{GITHUB_API}/releases/{release_id}"
     notes_digest = load_notes_digest(tag, sha, release_id)
@@ -574,6 +672,7 @@ def publish_draft(
     verify_files(draft["assets"], expected, tag=tag, source="GitHub", draft=True)
     verify_managed("github")
     require_default_head(sha)
+    approved_tag = require_promoted_files(tag, sha, directory, expected)
     require_unique_release(tag, release_id)
     current = github_json(endpoint)
     require_release(current, release_id, tag, draft=True)
@@ -583,6 +682,7 @@ def publish_draft(
     )
     require_release_notes(current, tag, sha, notes_digest)
     verify_tag(tag, sha)
+    require_approved_tag(sha, approved_tag)
     published = github_json(endpoint, method="PATCH", body={"draft": False})
     require_release(published, release_id, tag, draft=False)
     require_release_notes(published, tag, sha, notes_digest)
@@ -609,6 +709,8 @@ def main() -> None:
     phase.add_argument("--prepare-pypi", action="store_true")
     phase.add_argument("--stage-draft", action="store_true")
     phase.add_argument("--publish-draft", type=int)
+    phase.add_argument("--resolve-promotion", action="store_true")
+    phase.add_argument("--verify-promoted-dist", action="store_true")
     parser.add_argument("--release-id", type=int)
     args = parser.parse_args()
     try:
@@ -616,11 +718,14 @@ def main() -> None:
         require(
             os.environ["GITHUB_REPOSITORY"] == REPO, "unexpected release repository"
         )
-        require(STABLE_TAG.fullmatch(tag) is not None, "expected a stable release tag")
         require(
             re.fullmatch(r"[0-9a-f]{40}", sha) is not None,
             "expected an exact release SHA",
         )
+        if args.resolve_promotion or args.verify_promoted_dist:
+            resolve_promotion(sha, args.dist, verify=args.verify_promoted_dist)
+            return
+        require(STABLE_TAG.fullmatch(tag) is not None, "expected a stable release tag")
         if args.prepare_pypi or args.stage_draft or args.publish_draft is not None:
             require(
                 os.environ["GITHUB_EVENT_NAME"] == "push"
@@ -628,14 +733,14 @@ def main() -> None:
                 "publication requires a tag push",
             )
         if args.prepare_pypi:
-            prepare_pypi(tag, sha)
+            prepare_pypi(tag, sha, args.dist)
         else:
             require(args.dist is not None, "expected an issued dist directory")
             files = expected_files(args.dist, tag[1:])
             if args.stage_draft:
                 stage_draft(tag, sha, files, args.dist)
             elif args.publish_draft is not None:
-                publish_draft(tag, sha, files, exact_id(args.publish_draft))
+                publish_draft(tag, sha, files, exact_id(args.publish_draft), args.dist)
             else:
                 if args.release_id is not None:
                     exact_id(args.release_id)

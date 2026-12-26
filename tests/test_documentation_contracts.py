@@ -13,6 +13,9 @@ import yaml
 from plugins.memory.cashew.config import DEFAULTS, get_config_schema
 
 ROOT = Path(__file__).resolve().parents[1]
+PROMOTION_CHECK = (
+    "(github.ref != 'refs/tags/v0.11.0' || needs.build.outputs.promotion != '')"
+)
 
 
 def test_release_workflow_syncs_both_manifests_from_pyproject() -> None:
@@ -39,6 +42,7 @@ def test_release_publishes_only_verified_artifacts_from_a_stable_tag_push() -> N
     jobs = workflow["jobs"]
     assert workflow["permissions"] == {"contents": "read"}
     reads = {"actions": "read", "contents": "read", "issues": "read"}
+    assert jobs["build"]["permissions"] == reads
     assert jobs["publish-pypi"]["permissions"] == {**reads, "id-token": "write"}
     assert jobs["github-release"]["permissions"] == {**reads, "contents": "write"}
     dependencies = {
@@ -66,6 +70,7 @@ def test_release_publishes_only_verified_artifacts_from_a_stable_tag_push() -> N
         "github.event_name == 'push'",
         "github.ref_type == 'tag'",
         "needs.build.outputs.stable-tag-push == 'true'",
+        PROMOTION_CHECK,
         *stage_checks,
         fresh("verify-managed"),
     ]
@@ -101,8 +106,8 @@ def test_release_publishes_only_verified_artifacts_from_a_stable_tag_push() -> N
         }
     pypi = jobs["publish-pypi"]["steps"]
     assert pypi[-3]["run"] == (
-        "timeout 150s python3 -E -B "
-        "release-gate/scripts/verify-release-publication.py --prepare-pypi"
+        "timeout 220s python3 -E -B "
+        "release-gate/scripts/verify-release-publication.py --prepare-pypi --dist dist/"
     )
     assert (
         pypi[-3]["env"]["EXPECTED_MANAGED_VERDICT"]
@@ -148,6 +153,10 @@ def test_github_release_checks_public_pypi_then_attaches_exact_dist() -> None:
     )
     for step in (stage, publish):
         assert step["env"]["GH_TOKEN"] == "${{ github.token }}"
+        assert step["env"]["DIST_ID"] == "${{ needs.build.outputs.dist-id }}"
+        assert (
+            step["env"]["EXPECTED_PROMOTION"] == "${{ needs.build.outputs.promotion }}"
+        )
         assert (
             step["env"]["EXPECTED_MANAGED_VERDICT"]
             == "${{ needs.verify-managed.outputs.verdict }}"
@@ -174,7 +183,9 @@ def test_partial_rerun_blocks_each_publication_job(producer, output, stale) -> N
     context = {
         "github.event_name": "push",
         "github.ref_type": "tag",
+        "github.ref": "refs/tags/v0.11.0",
         "needs.build.outputs.stable-tag-push": "true",
+        "needs.build.outputs.promotion": "approved",
         **{
             f"needs.{name}.outputs.{key}": "2"
             for name, keys in (
@@ -190,6 +201,13 @@ def test_partial_rerun_blocks_each_publication_job(producer, output, stale) -> N
 
     def allows(job):
         for term in jobs[job]["if"].split(" && "):
+            if term == PROMOTION_CHECK:
+                if (
+                    context["github.ref"] == "refs/tags/v0.11.0"
+                    and not context["needs.build.outputs.promotion"]
+                ):
+                    return False
+                continue
             name, expected = term.split(" == ")
             target = (
                 "2"
@@ -201,6 +219,19 @@ def test_partial_rerun_blocks_each_publication_job(producer, output, stale) -> N
         return True
 
     assert allows("publish-pypi") and allows("github-release")
+    context["needs.build.outputs.promotion"] = ""
+    assert not allows("publish-pypi") and not allows("github-release")
+    context["github.ref"] = "refs/tags/v0.12.0"
+    assert allows("publish-pypi") and allows("github-release")
+    context["github.event_name"] = "workflow_dispatch"
+    assert not allows("publish-pypi") and not allows("github-release")
+    context.update(
+        {
+            "github.event_name": "push",
+            "github.ref": "refs/tags/v0.11.0",
+            "needs.build.outputs.promotion": "approved",
+        }
+    )
     context[f"needs.{producer}.outputs.{output}"] = stale
     assert not allows("github-release")
     assert allows("publish-pypi") == (producer == "publish-pypi")

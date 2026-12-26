@@ -3036,6 +3036,13 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
             keyword_failed = False
             try:
                 with self._operation_admission() as admission:
+                    # Admission can wait while this instance is stopped and
+                    # initialized again, even against the same profile.
+                    with self._sync_state_lock:
+                        if not self._outcome_current_locked(ledger, generation):
+                            return ""
+                    if admission.graph_path != db_path.resolve(strict=False):
+                        return ""
                     try:
                         results = _retrieve_with_embedding_wait(
                             db_path=str(db_path),

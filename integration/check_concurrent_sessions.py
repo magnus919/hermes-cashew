@@ -1,4 +1,4 @@
-"""Qualify two sessions in one profile and another profile on Hermes 1.1.0."""
+"""Qualify concurrent sessions on Hermes 1.1.0 with python -m integration.check_concurrent_sessions."""
 
 from __future__ import annotations
 
@@ -280,7 +280,7 @@ def main() -> None:
     if args.plugin_source is None or not args.candidate:
         parser.error("--plugin-source and --candidate are required")
 
-    from hermes_host import (
+    from .hermes_host import (
         fixture_python,
         isolated_env,
         verify_hermes_110,

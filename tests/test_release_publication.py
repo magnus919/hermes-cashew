@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sys
+from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request
@@ -58,8 +59,15 @@ def public(tmp_path, monkeypatch):
         (tmp_path / filename).write_bytes(data)
     expected = publication.expected_files(tmp_path, "0.11.0")
     metadata = {
-        f"{API}/git/ref/tags/{TAG}": {"object": {"type": "tag", "sha": "b" * 40}},
-        f"{API}/git/tags/{'b' * 40}": {"object": {"type": "commit", "sha": SHA}},
+        f"{API}/git/ref/tags/{TAG}": {
+            "ref": f"refs/tags/{TAG}",
+            "object": {"type": "tag", "sha": "b" * 40},
+        },
+        f"{API}/git/tags/{'b' * 40}": {
+            "sha": "b" * 40,
+            "tag": TAG,
+            "object": {"type": "commit", "sha": SHA},
+        },
     }
     pypi = {
         "info": {"name": "hermes-cashew", "version": "0.11.0"},
@@ -315,7 +323,7 @@ def draft_service(public, tmp_path, monkeypatch):
         if state.get("moved"):
             raise ValueError("public tag does not resolve to the release SHA")
 
-    def managed(stage):
+    def managed(stage, *, defer=False):
         calls.append(("managed", stage))
         if state.get("approval"):
             raise ValueError(state["approval"])
@@ -449,7 +457,9 @@ def test_upgrade_warning_is_required_at_each_github_boundary(
         state["draft"]["body"] = body
     elif phase == "reread":
         monkeypatch.setattr(
-            publication, "verify_managed", lambda _: state["draft"].update(body=body)
+            publication,
+            "verify_managed",
+            lambda _, **kwargs: state["draft"].update(body=body),
         )
     else:
         state["patch_response"] = {"body": body}
@@ -520,10 +530,25 @@ def test_generated_suffix_must_match_original_receipt(
         for filename in expected:
             (dist / filename).write_bytes((tmp_path / filename).read_bytes())
         public[2].update(id=42)
+        monkeypatch.syspath_prepend(str(SCRIPT.parent))
+        event = tmp_path / "event.json"
+        event.write_text(
+            json.dumps(
+                {
+                    "ref": f"refs/tags/{TAG}",
+                    "after": "b" * 40,
+                    "created": True,
+                    "deleted": False,
+                    "forced": False,
+                }
+            )
+        )
         for key, value in {
             "GITHUB_REF_NAME": TAG,
             "GITHUB_SHA": SHA,
             "GITHUB_REPOSITORY": publication.REPO,
+            "GITHUB_EVENT_NAME": "push",
+            "GITHUB_EVENT_PATH": str(event),
         }.items():
             monkeypatch.setenv(key, value)
         monkeypatch.setattr(
@@ -610,7 +635,7 @@ def test_final_tag_check_fails_after_managed_verification(
         publication.stage_draft(TAG, SHA, expected, tmp_path)
     calls.clear()
 
-    def change_tag(_stage):
+    def change_tag(_stage, *, defer):
         state["moved" if moved else "deleted"] = True
 
     monkeypatch.setattr(publication, "verify_managed", change_tag)
@@ -661,7 +686,7 @@ def test_reread_rejects_changes_during_live_admission(
     expected, state, calls = draft_service
     publication.stage_draft(TAG, SHA, expected, tmp_path)
 
-    def concurrent_edit(_stage):
+    def concurrent_edit(_stage, *, defer):
         draft = state["draft"]
         if change == "asset-id":
             draft["assets"][0]["id"] = 555
@@ -691,7 +716,7 @@ def test_reread_ignores_download_count_and_existing_tag_target_echo(
     expected, state, calls = draft_service
     publication.stage_draft(TAG, SHA, expected, tmp_path)
 
-    def update_echo_and_counters(_stage):
+    def update_echo_and_counters(_stage, *, defer):
         state["draft"]["target_commitish"] = SHA
         state["draft"]["assets"][0]["download_count"] = 9
         state["draft"]["assets"].reverse()
@@ -835,6 +860,7 @@ def test_release_cli_holds_partial_upload_without_emitting_draft_id(
 @pytest.fixture
 def promotion_service(tmp_path, monkeypatch, draft_service):
     monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    import managed_admission as managed
     import release_promotion as promotion
 
     files, _, calls = draft_service
@@ -872,6 +898,60 @@ def promotion_service(tmp_path, monkeypatch, draft_service):
             "isMinimized": False,
         }
     ]
+    managed_approval = {
+        **comments[0],
+        "id": "IC_managed",
+        "url": f"https://github.com/{publication.REPO}/issues/272#issuecomment-2",
+        "createdAt": "2026-12-26T00:00:00Z",
+        "updatedAt": "2026-12-26T00:00:00Z",
+        "body": managed.APPROVAL
+        + json.dumps(
+            {
+                "operation": "fresh-candidate",
+                "sha": SHA,
+                "hermes_sha": managed.HERMES_SHA,
+                "fingerprint": "f" * 64,
+                "expires": "2026-12-26T01:00:00Z",
+            }
+        ),
+    }
+    comments.append(managed_approval)
+
+    class Clock(datetime):
+        current = managed.timestamp("2026-12-26T00:30:00Z")
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current
+
+    cutoff = managed.timestamp("2026-12-26T00:01:00Z")
+    admission = json.dumps(
+        {
+            "schema_version": 1,
+            "candidate": SHA,
+            "hermes_revision": managed.HERMES_SHA,
+            "operations": [
+                managed.qualify(
+                    name,
+                    rev or SHA,
+                    "CAUTION" if name == "fresh-candidate" else "PASS",
+                    "f" * 64,
+                    comments,
+                    Clock.current,
+                    approved_before=cutoff,
+                )
+                for name, rev in managed.OPERATIONS.items()
+            ],
+        }
+    ).encode()
+
+    def prepared_managed(stage, *, defer):
+        assert stage in {"pypi", "github"} and defer is True
+        calls.append(("managed", stage))
+        return admission, cutoff
+
+    monkeypatch.setattr(publication, "datetime", Clock)
+    monkeypatch.setattr(publication, "verify_managed", prepared_managed)
     now = {
         "workflow_id": promotion.WORKFLOW_ID,
         "path": promotion.WORKFLOW,
@@ -971,6 +1051,7 @@ def promotion_service(tmp_path, monkeypatch, draft_service):
 
     monkeypatch.setattr(publication, "github_json", api)
     monkeypatch.setattr(promotion, "approval_comments", lambda: comments)
+    monkeypatch.setattr(managed, "approval_comments", lambda: comments)
     event_path = tmp_path / "event.json"
 
     def set_event(manual=False, enabled=True):
@@ -1180,6 +1261,164 @@ def test_writer_rechecks_live_approval_and_attempt_artifact(promotion_service):
     with pytest.raises(SystemExit, match="qualification record edited"):
         cli("--publish-draft", "42", *dist())
     assert not any(action == "PATCH" for action, *_ in calls)
+
+
+def revoke_qualification(comments, change):
+    if change == "managed expiry":
+        publication.datetime.current = datetime.fromisoformat(
+            "2026-12-26T01:00:00+00:00"
+        )
+    else:
+        managed = change == "managed revocation"
+        prefix = (
+            "CASHEW MANAGED REVOCATION v1\n"
+            if managed
+            else ("CASHEW RELEASE QUALIFICATION REVOCATION v1\n")
+        )
+        comments.append(
+            {
+                **comments[0],
+                "id": "IC_revocation",
+                "body": prefix
+                + json.dumps({"approval_url": comments[1 if managed else 0]["url"]}),
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "phase", [("--prepare-pypi",), ("--stage-draft",), ("--publish-draft", "42")]
+)
+@pytest.mark.parametrize(
+    "change", ["managed revocation", "managed expiry", "promotion revocation"]
+)
+def test_joint_approval_snapshot_follows_slow_verification(
+    promotion_service, monkeypatch, phase, change
+):
+    cli, (dist, upload), _, comments, calls, _, promote = promotion_service
+    promote()
+    upload()
+    if phase[0] == "--publish-draft":
+        cli("--stage-draft", *dist())
+    calls.clear()
+    original = publication.check_promotion_files
+
+    def slow(*args):
+        original(*args)
+        revoke_qualification(comments, change)
+
+    monkeypatch.setattr(publication, "check_promotion_files", slow)
+    with pytest.raises(SystemExit, match="HOLD:.*approval|HOLD:.*qualification"):
+        cli(*phase, *dist())
+    assert not any(action in {"POST", "upload", "PATCH"} for action, *_ in calls)
+
+
+@pytest.mark.parametrize("when", ["draft POST", "first upload"])
+@pytest.mark.parametrize(
+    "change", ["managed revocation", "managed expiry", "promotion revocation"]
+)
+def test_authority_change_after_github_write_stops_next_write(
+    promotion_service, monkeypatch, when, change
+):
+    cli, (dist, upload), _, comments, calls, _, promote = promotion_service
+    promote()
+    upload()
+    original_json, original_request = (
+        publication.github_json,
+        publication.github_request,
+    )
+
+    def github_json(url, **kwargs):
+        result = original_json(url, **kwargs)
+        if kwargs.get("method") == "POST" and when == "draft POST":
+            revoke_qualification(comments, change)
+        return result
+
+    def github_request(*args, **kwargs):
+        yield from original_request(*args, **kwargs)
+        if kwargs.get("upload") and when == "first upload":
+            revoke_qualification(comments, change)
+
+    monkeypatch.setattr(publication, "github_json", github_json)
+    monkeypatch.setattr(publication, "github_request", github_request)
+    with pytest.raises(SystemExit, match="HOLD:.*publication may be partial"):
+        cli("--stage-draft", *dist())
+    assert [
+        action for action, *_ in calls if action in {"POST", "upload", "PATCH"}
+    ] == (["POST"] if when == "draft POST" else ["POST", "upload"])
+
+
+@pytest.mark.parametrize(
+    "phase",
+    [
+        ("--resolve-promotion",),
+        ("--prepare-pypi",),
+        ("--stage-draft",),
+        ("--publish-draft", "42"),
+    ],
+)
+def test_revocation_during_actions_lookup_cannot_pass(
+    promotion_service, monkeypatch, phase
+):
+    cli, (dist, upload), _, comments, calls, _, promote = promotion_service
+    args = ()
+    if phase[0] != "--resolve-promotion":
+        promote()
+        upload()
+        args = dist()
+    if phase[0] == "--publish-draft":
+        cli("--stage-draft", *args)
+    calls.clear()
+    original = publication.github_json
+
+    def api(url, **kwargs):
+        result = original(url, **kwargs)
+        if url.endswith("/actions/artifacts/444"):
+            revoke_qualification(comments, "promotion revocation")
+        return result
+
+    monkeypatch.setattr(publication, "github_json", api)
+    with pytest.raises(SystemExit, match="HOLD: qualification record edited, revoked"):
+        cli(*phase, *args)
+    assert not any(action in {"POST", "upload", "PATCH"} for action, *_ in calls)
+
+
+@pytest.mark.parametrize("replacement", ["none", "before readback", "while streaming"])
+def test_credentialless_readback_binds_exact_tag_object(
+    promotion_service, public, monkeypatch, replacement
+):
+    cli, (dist, upload), _, _, _, _, promote = promotion_service
+    promote()
+    upload()
+    cli("--stage-draft", *dist())
+    cli("--publish-draft", "42", *dist())
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    _, _, release, metadata, _, _ = public
+    release["id"] = 42
+    ref = metadata[f"{API}/git/ref/tags/{TAG}"]
+    ref["ref"] = f"refs/tags/{TAG}"
+    for tag_object in ("b" * 40, "c" * 40):
+        metadata[f"{API}/git/tags/{tag_object}"] = {
+            "sha": tag_object,
+            "tag": TAG,
+            "object": {"type": "commit", "sha": SHA},
+        }
+    if replacement == "before readback":
+        ref["object"]["sha"] = "c" * 40
+    elif replacement == "while streaming":
+        original = publication.fetch
+
+        def move(*args):
+            yield from original(*args)
+            ref["object"]["sha"] = "c" * 40
+
+        monkeypatch.setattr(publication, "fetch", move)
+    if replacement == "none":
+        cli("--include-github", "--release-id", "42", *dist())
+    else:
+        with pytest.raises(
+            SystemExit, match="HOLD: public release tag object changed.*already public"
+        ):
+            cli("--include-github", "--release-id", "42", *dist())
 
 
 def test_release_workflow_reemits_under_current_attempt_without_writer_access():

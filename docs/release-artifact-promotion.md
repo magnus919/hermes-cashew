@@ -32,14 +32,24 @@ run does not rebuild or fall back to different files.
    delivery ambiguity. An annotated tag is accepted only if the original push
    event identifies its exact tag object, and that object directly targets the
    candidate. The original source rehearsal artifact must remain available.
-   Both writers recheck the owner record and exact tag object, and compare
-   the current tag attempt's files with the qualification before writing.
+   Both writers compare the current tag attempt's files with the qualification
+   before writing. After the slow verification steps, they check the managed
+   and package approvals against the same fresh tracker read. GitHub repeats
+   that check after draft creation, before each upload, and before making the
+   draft public. The credentialless final check verifies the same exact tag
+   object from the original push, not only the commit it points to.
 
 To revoke, personally post `CASHEW RELEASE QUALIFICATION REVOCATION v1`
 followed by one JSON object with only `approval_url` (the comment permalink).
+Keep the revocation visible and withdraw the original receipt by deleting or
+minimizing it. The workflow sees current comment state, not a permanent audit
+history: deleting the revocation or editing away its marker can hide it.
+The last comment and ref checks and the following writes are not atomic.
 Editing, deleting, minimizing, or adding a second qualification record for the
 same candidate stops promotion. Do not substitute a later approval into a run,
 move the tag, overwrite assets, or retry only failed publisher jobs. If either
 destination may have been written, reconcile the public package and any exact
 GitHub release/draft read-only before seeking separate recovery authorization.
-Independently verify the public notes, published files and install after release.
+Treat a failed check after a write as a reconciliation hold. Leave any draft,
+uploaded assets and tag in place; verify the public notes, files and install
+independently after release.

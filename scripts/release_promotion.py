@@ -7,7 +7,10 @@ import json
 import os
 import re
 import subprocess
+from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
+from typing import Any, cast
 
 from managed_admission import (
     OWNER_ID,
@@ -36,43 +39,49 @@ SUCCESS_JOBS = {
     "Verify prior managed qualification",
 }
 SKIPPED_JOBS = {"Publish to PyPI", "Create GitHub Release"}
+Json = dict[str, Any]
+Lookup = Callable[[str], Json]
+Confirm = Callable[[list[Json]], None]
 
 
-def require(ok, reason):
+def require(ok: bool, reason: str) -> None:
     if not ok:
         raise ValueError(reason)
 
 
-def positive(value):
+def positive(value: object) -> bool:
     return type(value) is int and value > 0
 
 
-def env_id(name):
+def env_id(name: str) -> int:
     value = os.environ[name]
-    require(re.fullmatch(r"[1-9][0-9]{0,18}", value), f"invalid {name}")
+    require(re.fullmatch(r"[1-9][0-9]{0,18}", value) is not None, f"invalid {name}")
     return int(value)
 
 
-def sha(value, length=40):
-    return isinstance(value, str) and re.fullmatch(rf"[0-9a-f]{{{length}}}", value)
+def sha(value: object, length: int = 40) -> bool:
+    return (
+        isinstance(value, str)
+        and re.fullmatch(rf"[0-9a-f]{{{length}}}", value) is not None
+    )
 
 
-def unique(pairs):
+def unique(pairs: list[tuple[str, Any]]) -> Json:
     obj = dict(pairs)
     require(len(obj) == len(pairs), "duplicate release qualification fields")
     return obj
 
 
-def payload(body, prefix, keys):
+def payload(body: str, prefix: str, keys: set[str]) -> Json:
     require(len(body) <= 4096, "oversized release qualification record")
     data = json.loads(body[len(prefix) :], object_pairs_hook=unique)
     require(
         isinstance(data, dict) and set(data) == keys, "invalid qualification fields"
     )
-    return data
+    return cast(Json, data)
 
 
-def unedited(comment):
+def unedited(comment: Json) -> bool:
     return (
         comment["lastEditedAt"] is None
         and comment["updatedAt"] == comment["createdAt"]
@@ -80,7 +89,9 @@ def unedited(comment):
     )
 
 
-def approval(comments, candidate, cutoff):
+def approval(
+    comments: list[Json], candidate: str, cutoff: datetime
+) -> tuple[Json, datetime, tuple[str, str, str]]:
     matches = []
     revoked = set()
     for comment in comments:
@@ -110,6 +121,7 @@ def approval(comments, candidate, cutoff):
             rf"https://github\.com/{re.escape(REPOSITORY)}/issues/272#issuecomment-[1-9][0-9]*",
             url,
         )
+        is not None
         and unedited(comment)
         and url not in revoked
         and created < cutoff,
@@ -137,17 +149,19 @@ def approval(comments, candidate, cutoff):
     return record, created, (comment["id"], url, body_digest)
 
 
-def rows(data, key):
+def rows(data: Json, key: str) -> list[Json]:
     result = data[key]
     require(
         isinstance(result, list) and len(result) == data["total_count"],
         f"incomplete {key}",
     )
-    return result
+    return cast(list[Json], result)
 
 
-def exact_run(run, run_id, attempt, candidate, branch, event):
-    return (
+def exact_run(
+    run: Json, run_id: int, attempt: int, candidate: str, branch: str, event: str
+) -> bool:
+    return bool(
         run["id"] == run_id
         and run["run_attempt"] == attempt
         and run["workflow_id"] == WORKFLOW_ID
@@ -160,7 +174,16 @@ def exact_run(run, run_id, attempt, candidate, branch, event):
     )
 
 
-def artifact(api, candidate, run_id, attempt, artifact_id, branch, start, end=None):
+def artifact(
+    api: Lookup,
+    candidate: str,
+    run_id: int,
+    attempt: int,
+    artifact_id: int,
+    branch: str,
+    start: datetime,
+    end: datetime | None = None,
+) -> None:
     path = f"{ACTIONS}/runs/{run_id}/artifacts?name=dist-{attempt}&per_page=100"
     listing = rows(api(path), "artifacts")
     require(
@@ -186,7 +209,9 @@ def artifact(api, candidate, run_id, attempt, artifact_id, branch, start, end=No
     )
 
 
-def rehearsal(api, record, candidate, approval_created):
+def rehearsal(
+    api: Lookup, record: Json, candidate: str, approval_created: datetime
+) -> None:
     run_id, attempt = record["run_id"], record["attempt"]
     root = f"{ACTIONS}/runs/{run_id}"
     run = api(root)
@@ -247,7 +272,7 @@ def rehearsal(api, record, candidate, approval_created):
     require(api(root) == run, "source rehearsal changed during qualification")
 
 
-def tag_object(api, candidate):
+def tag_object(api: Lookup, candidate: str) -> str:
     ref = api(f"{API}/git/ref/tags/{TAG}")
     obj = ref["object"]
     require(
@@ -266,10 +291,34 @@ def tag_object(api, candidate):
         target["type"] == "commit" and target["sha"] == candidate,
         "release tag does not point directly to the candidate",
     )
-    return obj["sha"]
+    return cast(str, obj["sha"])
 
 
-def live(api, candidate, *, issued_id=None):
+def event_payload() -> Json:
+    with Path(os.environ["GITHUB_EVENT_PATH"]).open("rb") as stream:
+        raw = stream.read(2 * 1024 * 1024 + 1)
+    require(len(raw) <= 2 * 1024 * 1024, "oversized promotion event")
+    event = json.loads(raw, object_pairs_hook=unique)
+    require(isinstance(event, dict), "invalid promotion event")
+    return cast(Json, event)
+
+
+def pushed_tag_object(payload: Json) -> str:
+    require(
+        os.environ["GITHUB_EVENT_NAME"] == "push"
+        and payload["ref"] == f"refs/tags/{TAG}"
+        and payload["created"] is True
+        and payload["deleted"] is False
+        and payload["forced"] is False
+        and sha(payload["after"]),
+        "expected the original v0.11.0 tag creation event",
+    )
+    return cast(str, payload["after"])
+
+
+def live(
+    api: Lookup, candidate: str, *, issued_id: int | None = None
+) -> tuple[Json, str, str | None, Confirm]:
     require(
         sha(candidate) and os.environ["GITHUB_REPOSITORY"] == REPOSITORY,
         "promotion requires the canonical repository and candidate",
@@ -288,10 +337,7 @@ def live(api, candidate, *, issued_id=None):
         os.environ["GITHUB_REF"] == ref and os.environ["GITHUB_REF_TYPE"] == ref_type,
         "invalid promotion ref",
     )
-    with Path(os.environ["GITHUB_EVENT_PATH"]).open("rb") as stream:
-        raw = stream.read(2 * 1024 * 1024 + 1)
-    require(len(raw) <= 2 * 1024 * 1024, "oversized promotion event")
-    payload = json.loads(raw, object_pairs_hook=unique)
+    payload = event_payload()
     if event == "workflow_dispatch":
         enabled = payload["inputs"]["verify_promotion"]
         require(
@@ -331,11 +377,7 @@ def live(api, candidate, *, issued_id=None):
     if event == "push":
         object_id = tag_object(api, candidate)
         require(
-            payload["ref"] == ref
-            and payload["created"] is True
-            and payload["deleted"] is False
-            and payload["forced"] is False
-            and payload["after"] == object_id,
+            pushed_tag_object(payload) == object_id,
             "live tag object does not match the original tag creation event",
         )
     receipt = hashlib.sha256(
@@ -345,10 +387,17 @@ def live(api, candidate, *, issued_id=None):
             sort_keys=True,
         ).encode()
     ).hexdigest()
-    return record, receipt, object_id
+
+    def confirm(comments: list[Json]) -> None:
+        require(
+            approval(comments, candidate, cutoff) == (record, created, identity),
+            "promotion approval changed during verification",
+        )
+
+    return record, receipt, object_id, confirm
 
 
-def require_checkout(candidate):
+def require_checkout(candidate: str) -> None:
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, timeout=10)
     require(
         head.strip() == candidate, "promotion checkout does not match the candidate"

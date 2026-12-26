@@ -852,6 +852,39 @@ def test_is_memory_provider_active_fails_closed_without_host_seam(
     assert is_memory_provider_active(tmp_path) is False
 
 
+@pytest.mark.parametrize("selected", ["wheel", "flat", None])
+def test_wheel_activation_requires_the_selected_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selected: str | None
+) -> None:
+    from plugins import memory
+    from plugins.memory.cashew.config import is_memory_provider_active
+
+    home = tmp_path / "profile"
+    wheel = tmp_path / "site-packages" / "hermes_cashew"
+    origins = {"wheel": wheel, "flat": home / "plugins" / "cashew"}
+    scoped = []
+    constants = types.ModuleType("hermes_constants")
+    constants.set_hermes_home_override = lambda p: scoped.append(p)
+    constants.reset_hermes_home_override = lambda _token: scoped.pop()
+    config_mod = types.ModuleType("hermes_cli.config")
+    config_mod.load_config_readonly = lambda: {"memory": {"provider": "cashew"}}
+
+    def find_provider_dir(name: str) -> Path | None:
+        assert scoped == [home]
+        assert name == "cashew"
+        return origins[selected] if selected is not None else None
+
+    monkeypatch.setitem(sys.modules, "hermes_constants", constants)
+    monkeypatch.setitem(sys.modules, "hermes_cli", types.ModuleType("hermes_cli"))
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", config_mod)
+    monkeypatch.setattr(memory, "find_provider_dir", find_provider_dir, raising=False)
+
+    assert is_memory_provider_active(home, expected_origin=wheel) is (
+        selected == "wheel"
+    )
+    assert scoped == []
+
+
 def test_cron_skips_writes_when_memory_off_switched_or_disabled_and_resumes_cleanly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1019,10 +1052,14 @@ def test_cron_skips_writes_when_memory_off_switched_or_disabled_and_resumes_clea
     assert _is_embedded(db_a, "orphan-a")
 
 
+@pytest.mark.parametrize("wheel", [False, True])
 def test_cron_rechecks_provider_activation_after_admission(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    wheel: bool,
 ) -> None:
-    """Turning Cashew off while supervisor starts must block writes at admission."""
+    """Turning Cashew off or switching origins must block writes at admission."""
     from contextlib import contextmanager
 
     hermes_home = tmp_path / "profile"
@@ -1032,6 +1069,10 @@ def test_cron_rechecks_provider_activation_after_admission(
     checks = iter([True, False])
     closed = []
     sleep_calls = []
+    origin = tmp_path / "site-packages" / "hermes_cashew"
+    marker = {"config": {}}
+    if wheel:
+        marker.update(kind="wheel", implementation=str(origin))
 
     class Config:
         cashew_db_path = "cashew/brain.db"
@@ -1058,9 +1099,14 @@ def test_cron_rechecks_provider_activation_after_admission(
     def admit_operation(**_kwargs):
         yield None
 
+    def check_active(home, **kwargs):
+        assert home == hermes_home
+        assert kwargs == ({"expected_origin": origin} if wheel else {})
+        return next(checks)
+
     config_module = types.SimpleNamespace(
         load_effective_config_snapshot=lambda _home, _snapshot: Config(),
-        is_memory_provider_active=lambda _home: next(checks),
+        is_memory_provider_active=check_active,
         resolve_db_path=lambda home, raw: Path(home) / raw,
         resolve_model_fn=lambda **_kwargs: None,
     )
@@ -1090,7 +1136,7 @@ def test_cron_rechecks_provider_activation_after_admission(
     monkeypatch.setattr(
         sleep_cron_script,
         "_load_profile_modules",
-        lambda _home: (config_module, sleep_module, {"config": {}}),
+        lambda _home: (config_module, sleep_module, marker),
     )
     monkeypatch.setattr(
         sleep_cron_script.importlib, "import_module", lambda name: modules[name]
@@ -1218,12 +1264,16 @@ def test_legacy_pre_upgrade_script_skips_writes_and_reconciles_when_inactive(
     marker = installation_marker(home, impl.resolve(), CashewConfig())
     upgraded_template = (impl / "sleep_cron_script.py").read_text(encoding="utf-8")
     legacy_template = upgraded_template.replace(
-        "        if not config_module.is_memory_provider_active(hermes_home):\n"
+        "        if not config_module.is_memory_provider_active(\n"
+        "            hermes_home, **activation_options\n"
+        "        ):\n"
         "            print(json.dumps({}))\n"
         "            return\n",
         "",
     ).replace(
-        "                if not config_module.is_memory_provider_active(hermes_home):\n"
+        "                if not config_module.is_memory_provider_active(\n"
+        "                    hermes_home, **activation_options\n"
+        "                ):\n"
         '                    raise _CronAdmissionError("Cashew memory provider is inactive")\n',
         "",
     )

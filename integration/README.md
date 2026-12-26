@@ -96,34 +96,53 @@ scenarios.
 
 ## Native owner-managed wheel on Hermes v1.1.0
 
-Use a clean owner-managed virtual environment provisioned from the frozen
-lock of the Hermes v1.1.0 checkout at
-`064c0c9df2d1df27a813b5978bcd11fd757dcb2d`. Its lock requires Python 3.14.
-Install the exact candidate wheel into that interpreter before running:
+Use a disposable owner-managed virtual environment with Python 3.14 and two
+Hermes checkouts at `064c0c9df2d1df27a813b5978bcd11fd757dcb2d` (v1.1.0).
+Use a pristine reference checkout (`HERMES_110_SOURCE`) for the frozen lock and
+verification, and a separate clean checkout (`HERMES_INSTALL_SOURCE`) for the
+supported editable host install. Hermes does not support building its wheel
+outside Nix. The tag's Python package metadata still reports `1.0.6`; the
+runner verifies the exact revision and compares installed module bytes with it.
+Cashew itself must be installed from the exact candidate wheel:
 
 ```sh
 UV_PROJECT_ENVIRONMENT="$WHEEL_VENV" uv sync --frozen --no-dev --no-install-project \
   --python 3.14 --project "$HERMES_110_SOURCE"
+uv pip install --python "$WHEEL_VENV/bin/python" --no-deps \
+  --editable "$HERMES_INSTALL_SOURCE"
 uv pip install --python "$WHEEL_VENV/bin/python" "$CANDIDATE_WHEEL"
-"$WHEEL_VENV/bin/python" integration/run_wheel_host.py \
+env -u PYTHONPATH "$WHEEL_VENV/bin/python" -B integration/run_wheel_host.py \
   --hermes-source "$HERMES_110_SOURCE" --wheel "$CANDIDATE_WHEEL"
 ```
 
-Use a pristine tagged checkout. The verifier rejects untracked and ignored
-source files such as bytecode or generated markers.
+The verifier rejects untracked and ignored files such as bytecode or generated
+metadata in the reference checkout. The runtime uses isolated Python without a
+Hermes `PYTHONPATH` or interpreter wrapper; a temporary `.pth` in each
+disposable virtual environment supplies only the offline embedding fixture.
 
 This runner checks installed provider bytes against the supplied wheel.
 Hermes' actual regular `plugins` package discovers and activates Cashew from
 wheel metadata, with no Cashew checkout on the runtime import path and no
 provider symlink. It proves offline turn persistence, recall across a fresh
 interpreter, and one retained script-only job that writes an embedding
-through the real scheduler. A separate collision scenario checks that Hermes
-lists Cashew once and uses the directory installation if both are present.
+through the real scheduler. Adding a directory installation to the same profile
+then checks that Hermes lists Cashew once, the stale wheel job does no work, and
+directory initialization preserves the same job ID and resumes maintenance.
 The model is a deterministic fixture, not a test of ML model availability.
 It does not exercise hosted isolation or a Hermes-managed dependency rebuild.
 
-To add a same-profile upgrade check, prepare a separate interpreter from the
-same host lock with the exact published 0.10.2 wheel and `cashew-brain==1.2.1`.
+To add a same-profile upgrade check, provision a second disposable environment
+with the same host lock and its own exact editable host checkout. Install the
+published 0.10.2 wheel and `cashew-brain==1.2.1` there:
+
+```sh
+UV_PROJECT_ENVIRONMENT="$PREVIOUS_VENV" uv sync --frozen --no-dev --no-install-project \
+  --python 3.14 --project "$HERMES_110_SOURCE"
+uv pip install --python "$PREVIOUS_VENV/bin/python" --no-deps \
+  --editable "$HERMES_PREVIOUS_INSTALL_SOURCE"
+uv pip install --python "$PREVIOUS_VENV/bin/python" "$PYPI_WHEEL" 'cashew-brain==1.2.1'
+```
+
 Add `--previous-python "$PREVIOUS_VENV/bin/python" --previous-wheel "$PYPI_WHEEL"`
 to the runner. It checks the published wheel digest, seeds history using the
 old symlink workaround, stops it cleanly, removes the disposable workaround,

@@ -371,12 +371,16 @@ def test_reconcile_existing_sleep_cron_upgrades_inactive_profile_without_touchin
     marker = installation_marker(profile_a, impl, provider_a._config)
     template = (impl / "sleep_cron_script.py").read_text(encoding="utf-8")
     legacy_template = template.replace(
-        "        if not config_module.is_memory_provider_active(hermes_home):\n"
+        "        if not config_module.is_memory_provider_active(\n"
+        "            hermes_home, **activation_options\n"
+        "        ):\n"
         "            print(json.dumps({}))\n"
         "            return\n",
         "",
     ).replace(
-        "                if not config_module.is_memory_provider_active(hermes_home):\n"
+        "                if not config_module.is_memory_provider_active(\n"
+        "                    hermes_home, **activation_options\n"
+        "                ):\n"
         '                    raise _CronAdmissionError("Cashew memory provider is inactive")\n',
         "",
     )

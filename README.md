@@ -12,7 +12,14 @@ consolidation on a persistent Hermes cron schedule.
 
 ## Integrity audit
 
-Existing profiles can be inspected without opening a writable database:
+Existing profiles can be inspected without opening a writable database. In the
+Python environment that owns the wheel, run:
+
+```bash
+python -m hermes_cashew.integrity /path/to/brain.db
+```
+
+From a source checkout or editable install, use the source module instead:
 
 ```bash
 python -m plugins.memory.cashew.integrity /path/to/brain.db
@@ -29,10 +36,12 @@ effect. Reports include only bounded counts and reason codes; historical merge
 intent remains an explicit manual-review item because it cannot be reconstructed
 from the stored graph safely.
 
-The explicit operator apply surface is opt-in and backup-backed:
+The explicit operator apply surface is opt-in and backup-backed. Use
+`hermes_cashew.integrity` for a wheel or `plugins.memory.cashew.integrity` for
+source or editable development:
 
 ```bash
-python -m plugins.memory.cashew.integrity --apply --confirm /path/to/brain.db
+python -m hermes_cashew.integrity --apply --confirm /path/to/brain.db
 ```
 
 The command takes the canonical exclusive maintenance lease, reads the stored
@@ -171,7 +180,13 @@ hermes memory status
 If Cashew is inactive in a profile (for example after `hermes memory off`,
 switching memory providers, or disabling the plugin), reconcile any existing
 profile-owned sleep cron job and generated script in place without re-enabling
-Cashew:
+Cashew. In the Python environment that owns the wheel, run:
+
+```bash
+python -m hermes_cashew.cron_reconcile --hermes-home "$HERMES_HOME"
+```
+
+From a source checkout or editable install, use the source module instead:
 
 ```bash
 python -m plugins.memory.cashew.cron_reconcile --hermes-home "$HERMES_HOME"

@@ -109,6 +109,9 @@ uv pip install --python "$WHEEL_VENV/bin/python" "$CANDIDATE_WHEEL"
   --hermes-source "$HERMES_110_SOURCE" --wheel "$CANDIDATE_WHEEL"
 ```
 
+Use a pristine tagged checkout. The verifier rejects untracked and ignored
+source files such as bytecode or generated markers.
+
 This runner checks installed provider bytes against the supplied wheel.
 Hermes' actual regular `plugins` package discovers and activates Cashew from
 wheel metadata, with no Cashew checkout on the runtime import path and no

@@ -198,6 +198,8 @@ jobs:
           assert eps[0].load() is hermes_cashew and callable(hermes_cashew.register)
           print(f'wheel import: {loaded}')
           "
+              "$WHEEL_SMOKE_VENV/bin/python" -m hermes_cashew.cron_reconcile --help
+              "$WHEEL_SMOKE_VENV/bin/python" -m hermes_cashew.integrity --help
               "$WHEEL_SMOKE_VENV/bin/python" "$GITHUB_WORKSPACE/scripts/verify-cashew-baseline.py" --installed
             )
           } 2>&1 | tee wheel-smoke.log

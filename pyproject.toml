@@ -125,7 +125,7 @@ disable_error_code = ["type-arg"]
 
 [tool.deptry]
 extend_exclude = ["tests", "__init__\\.py", "\\.venv"]
-known_first_party = ["plugins", "cashew_archive", "hermes_host", "managed_evidence", "managed_scan"]
+known_first_party = ["plugins", "cashew_archive", "hermes_host", "managed_admission", "managed_evidence", "managed_scan"]
 package_module_name_map = { "opentelemetry-api" = "opentelemetry" }
 
 [tool.deptry.per_rule_ignores]

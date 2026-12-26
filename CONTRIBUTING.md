@@ -289,9 +289,91 @@ edit bundled engine algorithms. The release workflow rejects direct URL runtime
 dependencies; all declared requirements must survive Hermes' index-only admission.
 
 1. Version is bumped in `pyproject.toml` and `CHANGELOG.md` is updated
-2. A tag is pushed (`vX.Y.Z`)
-3. For non-RC tags, CI publishes to PyPI via OIDC trusted publishing
-4. `v*-rc*` tags run tests and build uploadable artifacts, but skip publication; non-RC tags publish to PyPI directly. There is no TestPyPI publication job.
+2. Dispatch managed qualification on `main` for the exact release commit.
+   After it succeeds, manually dispatch the Release workflow on that same
+   exact commit immediately before tagging. Confirm the nonpublishing run
+   retrieves admission evidence from the current managed attempt and
+   revalidates its original approvals. Confirm both publication jobs are
+   skipped. If the candidate changes or approval is missing, expired, edited,
+   or revoked, hold and repeat qualification and preflight as applicable.
+   A successful preflight does not authorize tagging; obtain tag approval
+   separately before pushing `vX.Y.Z`.
+3. CI runs tests, builds once, and validates the wheel and sdist from the
+   uploaded artifact in clean environments. The wheel must also pass native
+   discovery and upgrade from the prior published wheel on Hermes v1.1.0.
+   The host uses its supported editable installation; Cashew uses the built
+   wheel with no provider symlink or checkout on its import path.
+4. Each publisher rechecks the same managed verdict and live approvals and
+   peels the live public tag to the exact candidate SHA immediately before
+   publishing, after any environment wait. Keep release tags protected:
+   neither GitHub nor PyPI makes those checks atomic with publication.
+   Keep the candidate at the head of the default branch (`main`) through both
+   publishers. CI checks this before PyPI and before both GitHub transitions so
+   the GitHub job does not need permission to change workflow files.
+   Expired or revoked approval holds publication even if preflight succeeded.
+   Only an exact stable `vMAJOR.MINOR.PATCH` tag push publishes those same
+   artifacts to PyPI via OIDC trusted publishing. The GitHub publisher downloads
+   the same immutable artifact by ID, verifies that the public PyPI filenames
+   and bytes match, and checks for preexisting releases and drafts using an
+   authenticated read. CI rechecks approval and tag before creating a fresh
+   draft with release notes, then uploads that wheel and sdist to its exact ID.
+   After upload, CI checks the exact draft ID, tag, and both downloaded assets
+   against the immutable artifact and public PyPI bytes. After rechecking live
+   approvals, it rereads the exact draft and checks that its notes and asset
+   identities and metadata have not changed. It peels the public tag again
+   before making that ID public. CI then verifies
+   that the same release ID and both public destinations match the issued
+   artifact and that the public tag still resolves to the exact SHA.
+   Availability checks are bounded; unexpected files or digests stop the run.
+   Manual dispatch and non-stable tags never publish. The build,
+   archive checks, host checks, managed verifier, and PyPI success before
+   GitHub publication must all come from the current attempt.
+   There is no TestPyPI publication job.
+
+### Reconcile a partial publication
+
+Stop automated publication and inspect both destinations before choosing a recovery.
+Do not write to either destination while collecting evidence.
+
+1. Resolve the exact public tag to its commit SHA (peel annotated tags).
+   Compare it with the approved candidate and the original Release workflow's
+   repo, tag push, commit, run ID, and publishing attempt. From that attempt,
+   record the issued `dist-<attempt>` artifact ID and both filenames and SHA-256
+   digests from **Verify built wheel and sdist**. Retrieve that immutable artifact
+   by ID and independently hash the wheel and sdist. A missing artifact or any
+   disagreement is a hold. Do not rebuild or substitute evidence from another
+   attempt.
+2. Query the live PyPI version and public GitHub Release for that exact tag.
+   Record public URLs and distinguish absent, incomplete, complete, and unknown.
+   For PyPI, compare the file list and each registry digest, then download and
+   independently hash the public files against the issued artifact. For GitHub,
+   verify the release is published (not a draft), with the same tag and peeled
+   SHA. The wheel and sdist attachments are required: compare their filenames
+   and hash their downloaded bytes against that same artifact. GitHub's generated
+   source archives are not the wheel or sdist. Use an authorized read that can
+   see drafts to list releases for the exact tag. Public lookups do not show
+   unpublished drafts. Record any draft's ID, tag, and asset names, sizes,
+   upload states and downloaded hashes. Use the peeled public tag, not the
+   draft's `target_commitish`, to identify the commit. If an upload failed, start with
+   the draft ID in the staging log but confirm the ID and uniqueness against
+   the authenticated API. A draft (even empty) is incomplete, not absent.
+   A network or authorization error or ambiguous draft is not evidence of
+   absence.
+3. Record the result and hold for separate maintainer authorization for any
+   corrective write, including an approved retry:
+
+   | PyPI | GitHub | Disposition |
+   | --- | --- | --- |
+   | Mismatch or unknown at either destination | Any | Hold. Record the discrepancy or inaccessible evidence and escalate. |
+   | Absent | Absent | Propose a full retry of the original tag workflow only if the exact tag still resolves to the current default-branch head and admission is still valid. Do not rerun failed jobs alone. |
+   | Complete and matching | Absent or incomplete | Keep the PyPI files. Propose only the missing GitHub publication or asset correction using the original verified artifact. If a draft exists, reconcile that exact ID and its assets, then recheck the live tag and approvals before requesting authorization for any change. Do not rerun the tag workflow. |
+   | Incomplete | Absent, incomplete or complete | Keep existing public files and document exactly what is missing. Escalate for a maintainer-approved recovery plan; do not fill the gap automatically. |
+   | Absent | Incomplete or complete | Unexpected order. Keep the GitHub Release and escalate; do not publish to PyPI to fill the gap automatically. |
+   | Complete and matching | Complete and matching | Record both public receipts. No corrective write is needed. |
+
+Do not move or recreate the tag, overwrite or re-upload public files, delete a
+release, or assume authority to yank a package. Later qualification cannot
+retroactively authorize the original tag run.
 
 ## License
 

@@ -7,10 +7,10 @@ on:
   push:
     tags:
       - "v*"   # all version tags: v0.1.0, v0.1.0-rc1, v0.1.0-rc2, etc.
-  workflow_dispatch:       # allow manual re-runs (e.g. retry a failed PyPI publish)
+  workflow_dispatch:       # build and verify only; rerun the original tag run to retry publication
 
 permissions:
-  id-token: write   # required for OIDC trusted publishing
+  contents: read
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -91,12 +91,27 @@ jobs:
     name: Build distribution
     runs-on: ubuntu-latest
     needs: test
+    outputs:
+      dist-id: ${{ steps.upload.outputs.artifact-id }}
+      stable-tag-push: ${{ steps.publication.outputs.stable-tag-push }}
+      built-attempt: ${{ steps.record.outputs.attempt }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+      - name: Classify stable tag push
+        id: publication
+        run: |
+          set -euo pipefail
+          stable='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" =~ $stable ]]; then
+            echo 'stable-tag-push=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'stable-tag-push=false' >> "$GITHUB_OUTPUT"
+          fi
       - name: Validate version matches tag
+        if: github.ref_type == 'tag'
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           TAG_VERSION="${TAG_VERSION%%-*}"
@@ -124,10 +139,250 @@ jobs:
       - name: Build wheel and sdist
         run: .venv/bin/python -m build
       - name: Upload dist artifacts
+        id: upload
         uses: actions/upload-artifact@v7
         with:
-          name: dist
+          name: dist-${{ github.run_attempt }}
           path: dist/
+          if-no-files-found: error
+      - name: Record build attempt
+        id: record
+        run: printf 'attempt=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+  verify-dist:
+    name: Verify built wheel and sdist
+    runs-on: ubuntu-latest
+    needs: build
+    if: needs.build.outputs.built-attempt == format('{0}', github.run_attempt)
+    timeout-minutes: 15
+    outputs:
+      verified-attempt: ${{ steps.record.outputs.attempt }}
+    env:
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      HF_DATASETS_OFFLINE: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Download the built artifacts
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.dist-id }}
+          path: dist/
+      - name: Verify archive contents and record digests
+        run: |
+          set -euo pipefail
+          set -- dist/*.whl dist/*.tar.gz
+          test "$#" -eq 2
+          test -f "$1"
+          test -f "$2"
+          python scripts/verify-distributions.py dist/*
+          sha256sum dist/*
+      - name: Verify clean installs of the built wheel and sdist
+        run: |
+          set -euo pipefail
+          version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          for archive in "$GITHUB_WORKSPACE"/dist/*; do
+            smoke=$(mktemp -d "$RUNNER_TEMP/cashew-dist.XXXXXX")
+            python -m venv "$smoke/venv"
+            "$smoke/venv/bin/python" -m pip install "$archive"
+            (
+              cd "$smoke"
+              "$smoke/venv/bin/python" "$GITHUB_WORKSPACE/scripts/verify-cashew-baseline.py" --installed
+              "$smoke/venv/bin/python" - "$version" <<'PY'
+          import sys
+          from importlib.metadata import distribution
+
+          package = distribution("hermes-cashew")
+          assert package.version == sys.argv[1], (package.version, sys.argv[1])
+          providers = [
+              entry for entry in package.entry_points
+              if entry.name == "cashew"
+              and entry.group in {"hermes_agent.plugins", "hermes_agent.memory_providers"}
+          ]
+          assert providers, "missing installed Cashew entry point"
+          for entry in providers:
+              entry.load()
+              print(f"Loaded {entry.group}: {entry.value} ({package.version})")
+          PY
+            )
+          done
+      - name: Exercise the sdist through the flat plugin loader
+        run: |
+          set -euo pipefail
+          smoke=$(mktemp -d "$RUNNER_TEMP/cashew-flat.XXXXXX")
+          home="$smoke/profile"
+          source="$home/plugins/cashew"
+          mkdir -p "$source"
+          tar -xzf dist/*.tar.gz --strip-components=1 -C "$source"
+          python -m venv "$smoke/venv"
+          "$smoke/venv/bin/python" -m pip install dist/*.whl
+          (
+            cd "$smoke"
+            "$smoke/venv/bin/python" "$GITHUB_WORKSPACE/scripts/smoke-flat-install.py" "$source" "$home"
+          )
+      - name: Record archive verification attempt
+        id: record
+        run: printf 'attempt=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+  verify-wheel-host:
+    name: Verify release wheel on Hermes v1.1.0
+    runs-on: ubuntu-latest
+    needs: build
+    if: needs.build.outputs.built-attempt == format('{0}', github.run_attempt)
+    timeout-minutes: 30
+    outputs:
+      verified-attempt: ${{ steps.record.outputs.attempt }}
+    env:
+      HERMES_HOST_SHA: 064c0c9df2d1df27a813b5978bcd11fd757dcb2d
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      HF_DATASETS_OFFLINE: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ env.HERMES_HOST_SHA }}
+          path: .hermes-release-host
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.dist-id }}
+          path: dist/
+      - name: Provision clean current and prior wheel environments
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/cashew-wheel-host"
+          source="$GITHUB_WORKSPACE/.hermes-release-host"
+          previous="$work/previous/hermes_cashew-0.10.2-py3-none-any.whl"
+          verify_host() {
+            python - "$@" <<'PY'
+          import sys
+          from pathlib import Path
+
+          from integration.hermes_host import verify_hermes_110
+
+          options = {"editable": True} if sys.argv[2:] == ["--editable"] else {}
+          verify_hermes_110(Path(sys.argv[1]), **options)
+          PY
+          }
+          verify_host "$source"
+          export UV_PYTHON_INSTALL_DIR="$work/python"
+          export UV_PYTHON_BIN_DIR="$work/python-bin"
+          python -m pip install "uv==0.11.18"
+          uv python install --managed-python 3.14.9
+          python -m pip download --no-deps --only-binary=:all: \
+            --index-url https://pypi.org/simple --dest "$work/previous" "hermes-cashew==0.10.2"
+          printf '%s  %s\n' 98a971170f5150b6dfe5a2909cb61d55641d0f2be14dce6401c17542bd680b25 "$previous" \
+            | sha256sum --check
+          for lane in candidate prior; do
+            venv="$work/$lane"
+            host="$work/$lane-hermes"
+            test ! -e "$host" && test ! -e "$venv" || exit 1
+            git clone --no-hardlinks --no-checkout "$source" "$host"
+            git -C "$host" checkout --detach "$HERMES_HOST_SHA"
+            verify_host "$host"
+            UV_PROJECT_ENVIRONMENT="$venv" uv sync --frozen --no-dev --no-install-project \
+              --managed-python --python 3.14.9 --project "$source"
+            uv pip freeze --python "$venv/bin/python" > "$work/$lane-constraints.txt"
+            uv pip install --python "$venv/bin/python" --no-deps --editable "$host"
+            verify_host "$host" --editable
+            env -u PYTHONPATH "$venv/bin/python" -IB - "$host" <<'PY'
+          import json
+          import sys
+          from importlib.metadata import distribution
+          from pathlib import Path
+          from urllib.parse import urlparse
+          from urllib.request import url2pathname
+
+          import hermes_cli.config
+          import hermes_constants
+
+          host = Path(sys.argv[1]).resolve()
+          direct_url = json.loads(distribution("hermes-agent").read_text("direct_url.json"))
+          source = urlparse(direct_url["url"])
+          assert source.scheme == "file" and direct_url["dir_info"]["editable"]
+          assert Path(url2pathname(source.path)).resolve() == host
+          for module in (hermes_constants, hermes_cli.config):
+              origin = Path(module.__file__).resolve()
+              assert origin.is_relative_to(host), origin
+              print(f"Installed Hermes editable origin: {origin}")
+          PY
+          done
+          uv pip install --python "$work/candidate/bin/python" \
+            --constraint "$work/candidate-constraints.txt" dist/*.whl
+          uv pip install --python "$work/prior/bin/python" \
+            --constraint "$work/prior-constraints.txt" "$previous" "cashew-brain==1.2.1"
+          "$work/candidate/bin/python" scripts/verify-cashew-baseline.py --installed
+      - name: Exercise native discovery, continuity, and scheduled maintenance
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/cashew-wheel-host"
+          {
+            env -u PYTHONPATH "$work/candidate/bin/python" -B integration/run_wheel_host.py \
+              --hermes-source "$GITHUB_WORKSPACE/.hermes-release-host" --wheel dist/*.whl &&
+            env -u PYTHONPATH "$work/candidate/bin/python" -B integration/run_wheel_host.py \
+              --hermes-source "$GITHUB_WORKSPACE/.hermes-release-host" --wheel dist/*.whl \
+              --previous-python "$work/prior/bin/python" \
+              --previous-wheel "$work/previous/hermes_cashew-0.10.2-py3-none-any.whl"
+          } 2>&1 | tee "$work/lifecycle.log"
+          python - "$GITHUB_WORKSPACE/.hermes-release-host" "$work" <<'PY'
+          from pathlib import Path
+          import sys
+
+          from integration.hermes_host import verify_hermes_110
+
+          verify_hermes_110(Path(sys.argv[1]))
+          for lane in ("candidate", "prior"):
+              verify_hermes_110(Path(sys.argv[2]) / f"{lane}-hermes", editable=True)
+          PY
+          if grep -E 'Downloading.*MiniLM' "$work/lifecycle.log"; then
+            echo '::error::Embedding model download detected during release wheel lifecycle.'
+            exit 1
+          fi
+      - name: Record native host verification attempt
+        id: record
+        run: printf 'attempt=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+  verify-managed:
+    name: Verify prior managed qualification
+    runs-on: ubuntu-latest
+    needs: [build, verify-dist, verify-wheel-host]
+    if: >-
+      needs.build.outputs.built-attempt == format('{0}', github.run_attempt) &&
+      needs.verify-dist.outputs.verified-attempt == format('{0}', github.run_attempt) &&
+      needs.verify-wheel-host.outputs.verified-attempt == format('{0}', github.run_attempt)
+    timeout-minutes: 3
+    outputs:
+      verified-attempt: ${{ steps.verify.outputs.release-attempt }}
+      verdict: ${{ steps.verify.outputs.managed-verdict }}
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Require an exact-commit managed verdict before release
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -E -B scripts/verify-managed-release.py
 
   # ---------------------------------------------------------------------------
   # Production PyPI publish — only for non-rc release tags (v1.0.0, v1.0.1)
@@ -135,23 +390,45 @@ jobs:
   publish-pypi:
     name: Publish to PyPI
     runs-on: ubuntu-latest
-    needs: build
-    if: contains(github.ref_name, '-') == false
+    needs: [build, verify-dist, verify-wheel-host, verify-managed]
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      needs.build.outputs.stable-tag-push == 'true' &&
+      needs.build.outputs.built-attempt == format('{0}', github.run_attempt) &&
+      needs.verify-dist.outputs.verified-attempt == format('{0}', github.run_attempt) &&
+      needs.verify-wheel-host.outputs.verified-attempt == format('{0}', github.run_attempt) &&
+      needs.verify-managed.outputs.verified-attempt == format('{0}', github.run_attempt)
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+      id-token: write
+    outputs:
+      published-attempt: ${{ steps.record.outputs.attempt }}
     environment:
       name: pypi
       url: https://pypi.org/project/hermes-cashew/
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          ref: ${{ github.sha }}
+          path: release-gate
+          persist-credentials: false
       - name: Download dist artifacts
         uses: actions/download-artifact@v8
         with:
-          name: dist
+          artifact-ids: ${{ needs.build.outputs.dist-id }}
           path: dist/
+      - name: Recheck live admission and tag before PyPI publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_MANAGED_VERDICT: ${{ needs.verify-managed.outputs.verdict }}
+        run: timeout 150s python3 -E -B release-gate/scripts/verify-release-publication.py --prepare-pypi
       - name: Publish to PyPI via trusted publishing
         uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Record successful PyPI publication attempt
+        id: record
+        run: printf 'attempt=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   # ---------------------------------------------------------------------------
   # GitHub Release — auto-generate release notes from merged PR titles
@@ -159,15 +436,48 @@ jobs:
   github-release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
-    needs: publish-pypi
+    timeout-minutes: 12
+    needs: [build, verify-dist, verify-wheel-host, verify-managed, publish-pypi]
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      needs.build.outputs.stable-tag-push == 'true' &&
+      needs.build.outputs.built-attempt == format('{0}', github.run_attempt) &&
+      needs.verify-dist.outputs.verified-attempt == format('{0}', github.run_attempt) &&
+      needs.verify-wheel-host.outputs.verified-attempt == format('{0}', github.run_attempt) &&
+      needs.verify-managed.outputs.verified-attempt == format('{0}', github.run_attempt) &&
+      needs.publish-pypi.outputs.published-attempt == format('{0}', github.run_attempt)
     permissions:
+      actions: read
+      issues: read
       contents: write
     steps:
-      - name: Create release with auto-generated notes
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: release-gate
+          persist-credentials: false
+      - name: Download the verified release files
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.dist-id }}
+          path: dist/
+      - name: Stage a new GitHub draft with the verified files
+        id: draft
         env:
+          DIST_ID: ${{ needs.build.outputs.dist-id }}
           GH_TOKEN: ${{ github.token }}
+          EXPECTED_MANAGED_VERDICT: ${{ needs.verify-managed.outputs.verdict }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            --generate-notes \
-            --verify-tag \
-            --title "$GITHUB_REF_NAME"
+          set -euo pipefail
+          printf 'Comparing issued distribution artifact ID %s\n' "$DIST_ID"
+          timeout 300s python3 -E -B release-gate/scripts/verify-release-publication.py --dist dist/ --stage-draft
+      - name: Verify the exact draft and publish it after live rechecks
+        env:
+          RELEASE_ID: ${{ steps.draft.outputs.release-id }}
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_MANAGED_VERDICT: ${{ needs.verify-managed.outputs.verdict }}
+        run: timeout 240s python3 -E -B release-gate/scripts/verify-release-publication.py --dist dist/ --publish-draft "$RELEASE_ID"
+      - name: Verify public GitHub and PyPI files match the issued artifact
+        env:
+          RELEASE_ID: ${{ steps.draft.outputs.release-id }}
+        run: timeout 120s python3 -E -B release-gate/scripts/verify-release-publication.py --dist dist/ --include-github --release-id "$RELEASE_ID"

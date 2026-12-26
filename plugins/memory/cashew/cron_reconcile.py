@@ -138,6 +138,35 @@ def owns_job(job: dict[str, Any], profile_id: str) -> bool:
     )
 
 
+def has_unowned_script_reference(
+    jobs: list[dict[str, Any]], script_dest: pathlib.Path, profile_id: str
+) -> bool:
+    """Check the generated script's references without changing job ownership."""
+    script_dir = script_dest.parent.resolve()
+    target = script_dest.resolve()
+    for job in jobs:
+        if owns_job(job, profile_id):
+            continue
+        for field in ("script", "monitor_script"):
+            script = job.get(field)
+            if not isinstance(script, str) or not script:
+                continue
+            try:
+                raw = pathlib.Path(script)
+                # The scheduler expands ~ in its own process. Cashew must not
+                # assume its current user home matches that scheduler's.
+                if raw.parts and raw.parts[0].startswith("~"):
+                    return True
+                reference = (script_dir / raw).resolve()
+                if reference == target:
+                    return True
+                if reference.is_relative_to(script_dir) and reference.samefile(target):
+                    return True
+            except (OSError, RuntimeError, ValueError):
+                continue
+    return False
+
+
 def _read_script_marker(script_path: pathlib.Path) -> dict[str, Any] | None:
     """Safely extract ``_INSTALLATION_MARKER`` from an existing script without executing it."""
     try:
@@ -193,7 +222,8 @@ def reconcile_existing_sleep_cron(
     (``hermes memory off``, switched provider, or disabled plugin) without
     requiring the user to re-enable Cashew. Never creates a new job if none is
     owned by this profile, never modifies unrelated jobs, and never touches
-    other Hermes profiles.
+    other Hermes profiles. Leaves the shared script intact if any unowned job
+    references it.
     """
     try:
         from cron.jobs import list_jobs, remove_job, use_cron_store
@@ -219,6 +249,14 @@ def reconcile_existing_sleep_cron(
         existing = [
             job for job in list_jobs(include_disabled=True) if isinstance(job, dict)
         ]
+        if has_unowned_script_reference(existing, script_dest, profile_id):
+            return {
+                "status": "failed",
+                "reason": "cron_ownership_conflict",
+                "job_id": None,
+                "script_updated": False,
+                "jobs_removed": 0,
+            }
         owned = [job for job in existing if owns_job(job, profile_id)]
         if not owned:
             return {

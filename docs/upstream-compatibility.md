@@ -205,6 +205,9 @@ The final #187 verification target is the full offline suite:
 uv run --frozen --extra dev pytest
 ```
 
+For a managed upgrade from an unmarked sleep job, see the
+[explicit cron migration and rollback procedure](cron-upgrade.md).
+
 ### Integrity repair delegation
 
 The selected composite includes the connection-aware `core.integrity` contract

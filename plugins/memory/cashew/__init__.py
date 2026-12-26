@@ -82,6 +82,7 @@ from .config import (
 from .cron_reconcile import (
     CRON_JOB_NAME,
     CRON_SCRIPT_NAME,
+    has_unowned_script_reference,
     installation_marker,
     owns_job,
     profile_cron_lock,
@@ -1050,12 +1051,14 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                                 fallback="keyword",
                                 cron=cron_state,
                             )
-                        elif cron_state in {"unavailable", "failed"}:
+                        elif cron_state in {"unavailable", "failed", "conflict"}:
                             self._set_health_locked(
                                 "degraded",
-                                "cron_unavailable"
-                                if cron_state == "unavailable"
-                                else "cron_registration_failed",
+                                {
+                                    "unavailable": "cron_unavailable",
+                                    "failed": "cron_registration_failed",
+                                    "conflict": "cron_ownership_conflict",
+                                }[cron_state],
                                 cron=cron_state,
                             )
                         elif (
@@ -1196,6 +1199,14 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                     for job in list_jobs(include_disabled=True)
                     if isinstance(job, dict)
                 ]
+                if has_unowned_script_reference(existing, script_dest, profile_id):
+                    self._sleep_cron_job_id = None
+                    with self._sync_state_lock:
+                        self._health_cron = "conflict"
+                    logger.warning(
+                        "sleep: cron ownership conflict; existing jobs and script left unchanged"
+                    )
+                    return
                 owned = [job for job in existing if owns_job(job, profile_id)]
                 if not enabled:
                     for job in owned:

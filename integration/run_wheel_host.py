@@ -143,14 +143,18 @@ def _assert_installed_host(source: Path, installation: Path) -> None:
         expected_version = tomllib.load(file)["project"]["version"]
     assert installed.version == expected_version, installed.version
     for name, relative in (
+        # Hermes's cron bootstrap makes the regular plugins root visible.
+        # Importing plugins first can bind the predecessor wheel's namespace.
+        ("agent.memory_manager", "agent/memory_manager.py"),
+        ("cron.jobs", "cron/jobs.py"),
         ("plugins", "plugins/__init__.py"),
         ("plugins.memory", "plugins/memory/__init__.py"),
-        ("agent.memory_manager", "agent/memory_manager.py"),
         ("hermes_constants", "hermes_constants.py"),
         ("hermes_cli.config", "hermes_cli/config.py"),
         ("cron.scheduler", "cron/scheduler.py"),
     ):
         module = importlib.import_module(name)
+        assert module.__file__ is not None, f"{name} resolved to a namespace package"
         origin = Path(module.__file__).resolve()
         assert origin == (installation / relative).resolve(), origin
         assert origin.read_bytes() == (source / relative).read_bytes(), origin

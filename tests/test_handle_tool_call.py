@@ -8,6 +8,8 @@ import json
 import logging
 import sqlite3
 
+import pytest
+
 from plugins.memory.cashew import CashewMemoryProvider
 from plugins.memory.cashew.config import DEFAULTS, resolve_db_path
 
@@ -142,7 +144,7 @@ def test_half_state_returns_error_envelope_no_log(tmp_path, caplog):
 
 
 def test_missing_query_returns_error_envelope_and_logs_once(tmp_path, caplog):
-    """RECALL-04: args={} -> KeyError inside main try block -> error envelope + one WARNING."""
+    """RECALL-04: missing query returns an error envelope and one warning."""
     p = _make_initialized_provider(tmp_path)
     try:
         with caplog.at_level(logging.WARNING, logger="plugins.memory.cashew"):
@@ -156,6 +158,47 @@ def test_missing_query_returns_error_envelope_and_logs_once(tmp_path, caplog):
         assert warnings[0].exc_info is not None
     finally:
         p.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("args", "echo"),
+    [
+        ({}, None),
+        ({"query": None}, None),
+        ({"query": 1}, None),
+        ({"query": ["text"]}, None),
+        *[
+            ({"query": "text", "max_nodes": value}, "text")
+            for value in (None, True, "2", 2.0, 0, 21)
+        ],
+        ({"query": "text", "domain": ""}, "text"),
+        ({"query": "text", "domain": None}, "text"),
+        ({"query": "text", "tag": ""}, "text"),
+        ({"query": "text", "tag": 1}, "text"),
+        ({"query": "text", "exclude_tags": "private"}, "text"),
+        ({"query": "text", "exclude_tags": ["private", None]}, "text"),
+    ],
+)
+def test_malformed_query_never_reaches_retrieval(tmp_path, mocker, args, echo):
+    provider = _make_initialized_provider(tmp_path)
+    vector = mocker.patch("plugins.memory.cashew._retrieve_with_embedding_wait")
+    keyword = mocker.patch.object(provider, "_keyword_search")
+    try:
+        assert json.loads(provider.handle_tool_call("cashew_query", args)) == {
+            "ok": False,
+            "tool": "cashew_query",
+            "error": "cashew recall failed",
+            "query": echo,
+        }
+        vector.assert_not_called()
+        keyword.assert_not_called()
+    finally:
+        provider.shutdown()
+
+
+def test_malformed_query_is_not_echoed_before_initialize():
+    response = CashewMemoryProvider().handle_tool_call("cashew_query", {"query": 1})
+    assert json.loads(response)["query"] is None
 
 
 def test_retrieval_exception_returns_error_envelope_and_logs_once(

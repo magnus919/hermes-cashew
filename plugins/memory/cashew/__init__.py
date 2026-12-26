@@ -104,6 +104,7 @@ from .tools import (
     build_extract_error_envelope,
     build_extract_success_envelope,
     build_success_envelope,
+    parse_query_options,
 )
 
 # Keep these private names available to existing adapter tests and loader
@@ -3538,30 +3539,32 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
             JSON string — NEVER None, NEVER raises into Hermes.
         """
         if name == "cashew_query":
-            if (
-                self._config is None
-                or self._initializing
-                or self._shutdown_started.is_set()
-            ):
-                return build_error_envelope(
-                    query=args.get("query"),
-                    error_message="cashew recall failed",
+            raw_query = args.get("query")
+            query = raw_query if isinstance(raw_query, str) else None
+            config = self._config
+            if config is None or self._initializing or self._shutdown_started.is_set():
+                return build_error_envelope(query=query)
+            try:
+                if query is None:
+                    raise ValueError("invalid query")
+                max_nodes, domain, tag, exclude_tags = parse_query_options(
+                    args, config.recall_k
                 )
+            except ValueError:
+                logger.warning(
+                    "cashew tool call %r has invalid arguments", name, exc_info=True
+                )
+                return build_error_envelope(query=query)
             with self._sync_state_lock:
                 ledger = self._outcomes
                 generation = self._health_generation
                 identity_ready = self._embedding_identity_ready
             try:
                 _t0 = time.perf_counter()
-                query = args["query"]
                 with trace_operation(
                     "cashew.query",
                     {"input_length": len(query)},
                 ) as span:
-                    max_nodes = args.get("max_nodes", self._config.recall_k)
-                    domain = args.get("domain")
-                    tag = args.get("tag")
-                    exclude_tags = args.get("exclude_tags")
                     vector_failed = False
                     if identity_ready:
                         # One immutable admission owns every graph-facing
@@ -3640,8 +3643,8 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                     operation="cashew.query",
                     session_id=self._session_id,
                     extra={
-                        "query_len": len(args.get("query", "")),
-                        "max_nodes": args.get("max_nodes", "default"),
+                        "query_len": len(query),
+                        "max_nodes": max_nodes,
                     },
                     telemetry=self._sentry_telemetry,
                 )
@@ -3650,10 +3653,7 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                     name,
                     exc_info=True,
                 )
-                return build_error_envelope(
-                    query=args.get("query"),
-                    error_message="cashew recall failed",
-                )
+                return build_error_envelope(query=query)
 
         elif name == "cashew_extract":
             # Half-state guard. No log — initialize() already warned when it
@@ -3667,12 +3667,20 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                 or self._shutdown_started.is_set()
             ):
                 return build_extract_error_envelope()
+            try:
+                user = args.get("user_content")
+                assistant = args.get("assistant_content")
+                if not isinstance(user, str) or not isinstance(assistant, str):
+                    raise ValueError("invalid conversation fields")
+            except ValueError:
+                logger.warning(
+                    "cashew tool call %r has invalid arguments", name, exc_info=True
+                )
+                return build_extract_error_envelope()
             with self._sync_state_lock:
                 ledger = self._outcomes
                 generation = self._health_generation
             try:
-                user = args["user_content"]  # KeyError caught below — tool-call failure
-                assistant = args["assistant_content"]
                 # Lazy import — keeps is_available free of core.session side effects.
                 from ._vendor.core.session import end_session
 
@@ -3704,7 +3712,7 @@ class CashewMemoryProvider(MemoryProvider):  # type: ignore[misc]
                     _exc,
                     operation="cashew.extract",
                     session_id=self._session_id,
-                    extra={"user_len": len(args.get("user_content", ""))},
+                    extra={"user_len": len(user)},
                     telemetry=self._sentry_telemetry,
                 )
                 logger.warning(

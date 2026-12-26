@@ -94,6 +94,32 @@ def test_extract_schema_passes_jsonschema_draft7():
 # -- Handler tests --
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        {},
+        {"assistant_content": "reply"},
+        {"user_content": "message"},
+        {"user_content": None, "assistant_content": "reply"},
+        {"user_content": 123, "assistant_content": "reply"},
+        {"user_content": "message", "assistant_content": None},
+        {"user_content": "message", "assistant_content": ["reply"]},
+    ],
+)
+def test_malformed_extract_never_reaches_backend(tmp_path, mocker, args):
+    end_session = mocker.patch("plugins.memory.cashew._vendor.core.session.end_session")
+    provider = make_initialized_provider(tmp_path)
+    try:
+        assert json.loads(provider.handle_tool_call("cashew_extract", args)) == {
+            "ok": False,
+            "tool": "cashew_extract",
+            "error": "cashew extract failed",
+        }
+        end_session.assert_not_called()
+    finally:
+        provider.shutdown()
+
+
 def test_extract_happy_path_returns_success_envelope(tmp_path, monkeypatch):
     fake_result = types.SimpleNamespace(
         new_nodes=["n1", "n2", "n3"], new_edges=["e1"], updated_nodes=[]

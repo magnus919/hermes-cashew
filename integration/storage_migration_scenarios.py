@@ -371,6 +371,28 @@ def _backups(graph: Path) -> list[Path]:
     ]
 
 
+def _retry_migration(script: Path, home: Path, retry: Path) -> None:
+    from hermes_host import pm_probe_command
+
+    # A bare script launch gives the probe directory precedence over the PM workspace.
+    subprocess.run(
+        pm_probe_command(
+            sys.executable,
+            Path(sys.prefix).resolve(strict=True),
+            script,
+            "--phase",
+            "verify",
+            "--profile",
+            str(home),
+            "--retry-profile",
+            str(retry),
+            record_origins=False,
+        ),
+        check=True,
+        timeout=60,
+    )
+
+
 def _run_matrix(provider: Any, home: Path, root: Path) -> None:
     cls = type(provider)
     _assert_seed_graph(home)
@@ -594,20 +616,7 @@ def _run_matrix(provider: Any, home: Path, root: Path) -> None:
     _copy_database(backups[0], restored_copy / GRAPH)
     with _running(cls(), restored_copy, ORIGINAL):
         _assert_identity(restored_copy, ORIGINAL, 1)
-    subprocess.run(
-        [
-            sys.executable,
-            __file__,
-            "--phase",
-            "verify",
-            "--profile",
-            str(home),
-            "--retry-profile",
-            str(interrupted),
-        ],
-        check=True,
-        timeout=60,
-    )
+    _retry_migration(Path(__file__), home, interrupted)
     assert _snapshot(backups[0]) == before
     _assert_seed_graph(home)
     _receipt(

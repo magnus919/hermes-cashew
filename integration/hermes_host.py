@@ -9,6 +9,35 @@ import sys
 from pathlib import Path
 
 HERMES_110_REVISION = "064c0c9df2d1df27a813b5978bcd11fd757dcb2d"
+ORIGIN_RECORD = "MANAGED_HERMES_ORIGINS "
+PM_HOST_MODULES = (
+    ("hermes_constants", "hermes_constants.py"),
+    ("hermes_cli.config", "hermes_cli/config.py"),
+    ("cron.jobs", "cron/jobs.py"),
+    ("cron.scheduler", "cron/scheduler.py"),
+    ("agent.memory_manager", "agent/memory_manager.py"),
+    ("plugins.memory", "plugins/memory/__init__.py"),
+)
+PM_PROBE = (
+    "import importlib.util, json, runpy, sys\n"
+    "from pathlib import Path\n"
+    "venv = Path(sys.argv[1])\n"
+    "if Path(sys.prefix).resolve(strict=True) != venv:\n"
+    "    raise RuntimeError('probe did not enter the selected PM venv')\n"
+    "workspace = venv.parent / 'workspace'\n"
+    "origins = []\n"
+    f"for module, relative in {PM_HOST_MODULES!r}:\n"
+    "    origin = Path(importlib.util.find_spec(module).origin).resolve(strict=True)\n"
+    "    if origin != workspace / relative:\n"
+    "        raise RuntimeError(f'unexpected PM origin for {module}: {origin}')\n"
+    "    origins.append(str(origin))\n"
+    "if sys.argv[2] == 'record':\n"
+    f"    print({ORIGIN_RECORD!r} + json.dumps(origins), flush=True)\n"
+    "script = Path(sys.argv[3]).resolve(strict=True)\n"
+    "sys.argv = [str(script), *sys.argv[4:]]\n"
+    "sys.path.append(str(script.parent))\n"
+    "runpy.run_path(str(script), run_name='__main__')"
+)
 _EDITABLE_METADATA = {
     "PKG-INFO",
     "SOURCES.txt",
@@ -17,6 +46,26 @@ _EDITABLE_METADATA = {
     "requires.txt",
     "top_level.txt",
 }
+
+
+def pm_probe_command(
+    python: str,
+    venv: Path,
+    script: Path,
+    *args: str,
+    record_origins: bool = True,
+) -> list[str]:
+    return [
+        python,
+        "-I",
+        "-B",
+        "-c",
+        PM_PROBE,
+        str(venv),
+        "record" if record_origins else "quiet",
+        str(script),
+        *args,
+    ]
 
 
 def _git_source(source: Path, *args: str) -> str:

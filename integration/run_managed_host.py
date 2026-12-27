@@ -20,7 +20,10 @@ from pathlib import Path, PurePosixPath
 
 from hermes_host import (
     HERMES_110_REVISION,
+    ORIGIN_RECORD,
+    PM_HOST_MODULES,
     isolated_env,
+    pm_probe_command,
     verify_hermes_110,
     write_embedding_fixture,
 )
@@ -40,34 +43,6 @@ PREVIOUS = "e1100f80045591046213b8ee7d4c738935f44b29"
 TRACKING_BASE = "602b27c75a92dcfa649a97ab34eff94d88e71c89"
 SLEEP_SCRIPT = "cashew-sleep-cycle.py"
 CRON_RECORD = "MANAGED_CRON_JOBS "
-ORIGIN_RECORD = "MANAGED_HERMES_ORIGINS "
-PM_HOST_MODULES = (
-    ("hermes_constants", "hermes_constants.py"),
-    ("hermes_cli.config", "hermes_cli/config.py"),
-    ("cron.jobs", "cron/jobs.py"),
-    ("cron.scheduler", "cron/scheduler.py"),
-    ("agent.memory_manager", "agent/memory_manager.py"),
-    ("plugins.memory", "plugins/memory/__init__.py"),
-)
-PM_PROBE = (
-    "import importlib.util, json, runpy, sys\n"
-    "from pathlib import Path\n"
-    "venv = Path(sys.argv[1])\n"
-    "if Path(sys.prefix).resolve(strict=True) != venv:\n"
-    "    raise RuntimeError('probe did not enter the selected PM venv')\n"
-    "workspace = venv.parent / 'workspace'\n"
-    "origins = []\n"
-    f"for module, relative in {PM_HOST_MODULES!r}:\n"
-    "    origin = Path(importlib.util.find_spec(module).origin).resolve(strict=True)\n"
-    "    if origin != workspace / relative:\n"
-    "        raise RuntimeError(f'unexpected PM origin for {module}: {origin}')\n"
-    "    origins.append(str(origin))\n"
-    f"print({ORIGIN_RECORD!r} + json.dumps(origins), flush=True)\n"
-    "script = Path(sys.argv[2]).resolve(strict=True)\n"
-    "sys.argv = [str(script), *sys.argv[3:]]\n"
-    "sys.path.append(str(script.parent))\n"
-    "runpy.run_path(str(script), run_name='__main__')"
-)
 
 
 class ManagedAdmission:
@@ -439,14 +414,7 @@ class ManagedProfile:
         python = self.python() if python is None else python
         workspace = self.pm_workspace(Path(python))
         output = self.run(
-            python,
-            "-I",
-            "-B",
-            "-c",
-            PM_PROBE,
-            str(workspace.parent / "venv"),
-            str(script),
-            *args,
+            *pm_probe_command(python, workspace.parent / "venv", script, *args),
             env=runtime_env,
         )
         origins = parse_runtime_origins(output)

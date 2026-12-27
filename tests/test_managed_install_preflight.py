@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -134,6 +135,54 @@ def test_probe_executes_only_with_the_committed_workspace(
         "    from cashew import Provider\n"
         "    return Provider()\n"
     )
+    staged = tmp_path / "migration-probe"
+    (staged / "plugins/memory").mkdir(parents=True)
+    (staged / "plugins/__init__.py").touch()
+    for name in ("storage_migration_scenarios.py", "hermes_host.py"):
+        shutil.copy2(runner.HERE / name, staged / name)
+    (staged / "sqlite_vec.py").touch()
+    child = staged / "retry.py"
+    child.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from plugins.memory import load_memory_provider\n"
+        "assert sys.flags.isolated and sys.dont_write_bytecode\n"
+        "expected = Path(sys.prefix).resolve().parent / 'workspace/plugins/memory/__init__.py'\n"
+        "assert Path(load_memory_provider.__globals__['__file__']) == expected\n"
+        "assert sys.argv[1:] == ['--phase', 'verify', '--profile', 'home', "
+        "'--retry-profile', 'interrupted']\n"
+        "print('retry used committed workspace')\n"
+    )
+    parent = staged / "parent.py"
+    parent.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from storage_migration_scenarios import _retry_migration\n"
+        "if sys.argv[1:] == ['wrong-origin']:\n"
+        f"    Path({str(script_path)!r}).write_text({(str(overlay) + chr(10))!r})\n"
+        "_retry_migration(Path(__file__).with_name('retry.py'), "
+        "Path('home'), Path('interrupted'))\n"
+    )
+    bare = subprocess.run(
+        [str(python), str(child)],
+        env={},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert bare.returncode != 0
+    assert (
+        "cannot import name 'load_memory_provider' from 'plugins.memory'" in bare.stderr
+    )
+    assert (
+        profile.run_managed(parent).splitlines()[-1] == "retry used committed workspace"
+    )
+    with pytest.raises(subprocess.CalledProcessError) as wrong_origin:
+        profile.run_managed(parent, "wrong-origin")
+    assert "unexpected PM origin" in wrong_origin.value.output
+    assert "retry used committed workspace" not in wrong_origin.value.output
+    script_path.write_text(str(workspace) + "\n")
+
     cron_probe = runner.HERE / "managed_cron.py"
     profile.run_managed(cron_probe, "check")
     output = profile.run_managed(cron_probe, "reconcile")
